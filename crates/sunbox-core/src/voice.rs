@@ -305,7 +305,9 @@ const FILTER_BASE_HZ: f64 = 7.7834;
 const CUTOFF_OCT: f64 = 10.0;
 /// Filter sweep (octaves) of Envelope 1 at full amount. Nothing in the firmware states it; the
 /// envelope is taken to drive the cutoff node over the same range as the cutoff CV. A narrower
-/// sweep leaves many factory basses that start from cutoff 0 below their own fundamental.
+/// sweep leaves many factory basses that start from cutoff 0 below their own fundamental. The
+/// amount follows a square law: "Snarussel" (amount 122) recorded from the hardware starts about
+/// as bright as a sweep of 2.4 octaves, half of what a straight line gives.
 const FILTER_ENV_OCT: f64 = 10.0;
 /// Resonance loop gain at full CV. Factory presets whose only sound source is the whistling filter
 /// ("Voltage 01/02", with pole 1 far above the others) need about 7; four equal poles need 4. The
@@ -318,11 +320,12 @@ const VCO_FM_OCT: f64 = 3.0;
 /// envelopes and key voltages, which run from 0 to 1: every source spans the same range.
 const BIPOLAR: f64 = 0.5;
 /// What a full-scale routing source does at full amount: pulse width, resonance and filter input
-/// (in their own units) and VCA gain. Estimates; cutoff moves over [`CUTOFF_OCT`].
+/// (in their own units) and VCA gain. Estimates; cutoff moves over [`CUTOFF_OCT`]. The VCA depth
+/// is fitted to a recording of "Snarussel", which shows no trace of its full-amount routings.
 const ROUTING_PW: f64 = 0.9;
 const ROUTING_RESO: f64 = 1.1;
 const ROUTING_VCF_IN: f64 = 0.84;
-const ROUTING_VCA: f64 = 1.5;
+const ROUTING_VCA: f64 = 0.045;
 
 /// Gain of a routing element at amount `amt` (0..=1). Of the 630-odd routings in the factory
 /// presets none uses an amount below 28 of 255, so the element is shut there. The square law above
@@ -1477,7 +1480,7 @@ impl AnalogVoice {
 
         // 5. Native 2× 4-Pole Morphable X-Pole Discrete OTA-C VCF (simultaneous ZDF Newton).
         let base_oct = cut_cv * CUTOFF_OCT
-            + env1 * fe_amt * FILTER_ENV_OCT
+            + env1 * fe_amt * fe_amt * FILTER_ENV_OCT
             + self.key_oct * ky_trc
             + dest_mod[4] * CUTOFF_OCT;
         let pole_f = [p0_f, p1_f, p2_f, p3_f];
@@ -1497,7 +1500,8 @@ impl AnalogVoice {
 
         // 6. Native 2× Discrete Analog Bipolar OTA VCA (ADAA1 input & output saturation).
         // Routed signals add to the fixed Envelope 2 path, as at every other destination.
-        let vca_gain = (env2 * ve_amt + dest_mod[7] * ROUTING_VCA).clamp(0.0, 1.5);
+        // The gain follows the square of Envelope 2, fitted to a recording of "Snarussel".
+        let vca_gain = (env2 * env2 * ve_amt + dest_mod[7] * ROUTING_VCA).clamp(0.0, 1.5);
         let (vca0, vca1) = self.vca.process_pair(vcf0, vcf1, vca_gain);
 
         // 7. Single Voice-Level Polyphase Half-Band Decimator (`2× -> 1×`, `-92.5 dB`) & Smooth Pan.
@@ -1903,35 +1907,83 @@ mod tests {
         assert!(cents(32.0) < 5.0 && cents(44.0) < 15.0, "{} {}", cents(32.0), cents(44.0));
     }
 
+    /// Level of a held saw with these CVs (0..=1). LFO 1 (Source 1 = 7, constant at `lfo1`) goes
+    /// to VCA AM (Destination 7, stored inverted as 0) through element 1 with this modifier.
+    fn held_level(cvs: &[(usize, f64)], modifier: u8, gate: bool, lfo1: f64) -> f64 {
+        let mut v = AnalogVoice::new(0, 44_100.0);
+        for &(ch, value) in cvs {
+            v.cv[ch] = (value * 8160.0) as u16;
+            v.cv_f[ch] = value;
+            v.on_cv_updated(ch);
+        }
+        v.write_mmio(1, 0x070F);
+        v.write_mmio(3, u16::from(modifier));
+        v.write_mmio(5, 0xFEFE);
+        v.write_mmio(2, if gate { 0xC000 } else { 0 });
+        let mut sum = 0.0;
+        for i in 0..22_050 {
+            let y = v.step_sample(0.0, 0.0, lfo1, 0.0, [0.0; 2]).0;
+            if i >= 11_025 {
+                sum += y * y;
+            }
+        }
+        (sum / 11_025.0).sqrt()
+    }
+
     /// Manual, Routing: a signal sent to the VCA is added to Envelope 2 and is heard even when
     /// no key is held, unless an envelope is its modifier.
     #[test]
     fn routing_into_the_vca_is_added_to_the_envelope() {
-        // LFO 1 (Source 1 = 7) -> VCA AM (Destination 7, stored inverted as 0).
-        let level = |modifier: u8, gate: bool| {
-            let mut v = AnalogVoice::new(0, 44_100.0);
-            for (ch, value) in [(cv::VC1LV, 1.0), (cv::CUTOF, 1.0), (cv::VEAMT, 0.5), (cv::E2SUS, 1.0),
-                (cv::E1SUS, 1.0), (cv::R1AMT, 1.0)]
-            {
-                v.cv[ch] = (value * 8160.0) as u16;
-                v.cv_f[ch] = value;
-                v.on_cv_updated(ch);
-            }
-            v.write_mmio(1, 0x070F);
-            v.write_mmio(3, u16::from(modifier));
-            v.write_mmio(5, 0xFEFE);
-            v.write_mmio(2, if gate { 0xC000 } else { 0 });
-            let mut sum = 0.0;
-            for i in 0..22_050 {
-                let y = v.step_sample(0.0, 0.0, 1.0, 0.0, [0.0; 2]).0;
-                if i >= 11_025 {
-                    sum += y * y;
-                }
-            }
-            (sum / 11_025.0).sqrt()
+        let level = |modifier, gate| {
+            let cvs = [(cv::VC1LV, 1.0), (cv::CUTOF, 1.0), (cv::VEAMT, 0.5), (cv::E2SUS, 1.0),
+                (cv::E1SUS, 1.0), (cv::R1AMT, 1.0)];
+            held_level(&cvs, modifier, gate, 1.0)
         };
-        assert!(level(0, false) > 0.01, "a constant amount opens the VCA without a key");
+        assert!(level(0, false) > 0.001, "a constant amount opens the VCA without a key");
         assert_eq!(level(3, false), 0.0, "Envelope 1 as modifier keeps it shut");
+    }
+
+    /// "Snarussel" recorded from the hardware falls 14 dB in 200 ms, which a gain proportional to
+    /// its Envelope 2 cannot do.
+    #[test]
+    fn vca_follows_the_square_of_envelope_2() {
+        let level = |sustain, amount| {
+            let cvs = [(cv::VC1LV, 0.2), (cv::CUTOF, 1.0), (cv::VEAMT, amount), (cv::E2SUS, sustain)];
+            held_level(&cvs, 0, true, 0.0)
+        };
+        let db = |a: f64, b: f64| 20.0 * (a / b).log10();
+        let sustain = db(level(0.5, 1.0), level(1.0, 1.0));
+        assert!((sustain + 12.0).abs() < 0.7, "half sustain: {sustain:.1} dB");
+        let amount = db(level(1.0, 0.5), level(1.0, 1.0));
+        assert!((amount + 6.0).abs() < 0.7, "half amount: {amount:.1} dB");
+    }
+
+    /// The same recording shows no trace of the two LFOs it routes to the VCA at full amount;
+    /// they must ripple its sustain (Envelope 2 at 84, amount 142), not chop it to silence.
+    #[test]
+    fn full_routing_does_not_chop_the_vca() {
+        let level = |lfo1| {
+            let cvs = [(cv::VC1LV, 0.5), (cv::CUTOF, 1.0), (cv::VEAMT, 142.0 / 255.0),
+                (cv::E2SUS, 84.0 / 255.0), (cv::R1AMT, 1.0)];
+            held_level(&cvs, 0, true, lfo1)
+        };
+        let swing = level(1.0) / level(-1.0);
+        assert!(swing > 1.1 && swing < 4.0, "swing {swing:.2}");
+    }
+
+    /// Envelope 1 sweeps the filter over the whole cutoff range at full amount and over a quarter
+    /// of it at half amount.
+    #[test]
+    fn filter_envelope_amount_follows_a_square_law() {
+        let level = |cutoff, amount| {
+            let cvs = [(cv::VC1LV, 0.5), (cv::VEAMT, 1.0), (cv::E2SUS, 1.0), (cv::E1SUS, 1.0),
+                (cv::CUTOF, cutoff), (cv::FEAMT, amount)];
+            held_level(&cvs, 0, true, 0.0)
+        };
+        for (amount, cutoff) in [(0.5, 0.25), (1.0, 1.0)] {
+            let ratio = level(0.0, amount) / level(cutoff, 0.0);
+            assert!((ratio - 1.0).abs() < 0.02, "amount {amount}: {ratio:.3}");
+        }
     }
 
     /// The factory presets play melodies on the self-oscillating filter, and the manual calls it
