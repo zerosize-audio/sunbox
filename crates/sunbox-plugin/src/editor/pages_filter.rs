@@ -99,15 +99,7 @@ impl EditorUi {
                     }
                 }
                 // Match exact X-Pole ZDF resonance feedback topology for 2-pole & all 16 4-pole modes
-                let (fb_re, fb_im, comp) = if !four_pole {
-                    let k = r_curve * 1.92;
-                    let (b_re, b_im) = if pole_lp[0] == pole_lp[1] {
-                        (y0_re - re, y0_im - im)
-                    } else {
-                        (re, im)
-                    };
-                    (1.0 - k * b_re, -k * b_im, 1.0)
-                } else {
+                let (fb_re, fb_im, comp) = if four_pole {
                     match n_hp_4p {
                         0 | 4 => {
                             let k = r_curve * 3.92;
@@ -122,6 +114,14 @@ impl EditorUi {
                             (1.0 - k * re, -k * im, 1.0)
                         }
                     }
+                } else {
+                    let k = r_curve * 1.92;
+                    let (b_re, b_im) = if pole_lp[0] == pole_lp[1] {
+                        (y0_re - re, y0_im - im)
+                    } else {
+                        (re, im)
+                    };
+                    (1.0 - k * b_re, -k * b_im, 1.0)
                 };
                 let num_mag = (re * re + im * im).sqrt() * comp;
                 let den_mag = (fb_re * fb_re + fb_im * fb_im).sqrt().max(0.06);

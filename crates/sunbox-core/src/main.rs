@@ -114,6 +114,24 @@ fn run_bench(voices: usize, seconds: f64, do_profile: bool) {
     }
 }
 
+/// Times the VCO section alone: 2 VCOs into 1 kernel, for `steps` samples.
+/// Returns the seconds taken and the summed output, which keeps the work from being optimized out.
+fn time_vcos(sample_rate_hz: f64, steps: usize) -> (f64, f64) {
+    let mut vcos = [SpmpVco::new(sample_rate_hz), SpmpVco::new(sample_rate_hz)];
+    let mut kernel = SpmpKernel::default();
+    let mut sink = 0.0;
+    let start = Instant::now();
+    for _ in 0..steps {
+        let mut mix = SILENT_PAIR;
+        for vco in &mut vcos {
+            vco.step_host(220.0, 0.5, true, false, None, 0.31, &mut mix);
+        }
+        let (a, b) = kernel.push_pair(&mix);
+        sink += a + b;
+    }
+    (start.elapsed().as_secs_f64(), sink)
+}
+
 fn profile_subsystems(fw: &FirmwareImage, voices: usize) {
     let mut eng = SunboxEngine::new(44_100.0);
     eng.load_firmware(fw).expect("boot failed");
@@ -195,22 +213,7 @@ fn profile_subsystems(fw: &FirmwareImage, voices: usize) {
     let pic_instrs = eng.cpu.instructions - pic_instr_start;
     let pic_cycs = eng.cpu.cycles - pic_cyc_start;
 
-    // Also measure the VCO section alone (2 VCOs into 1 kernel per voice x 1.0s)
-    let mut vco_sink = 0.0f64;
-    let t_vco = {
-        let mut vcos = [SpmpVco::new(sr), SpmpVco::new(sr)];
-        let mut kernel = SpmpKernel::default();
-        let tv0 = Instant::now();
-        for _ in 0..(frames * voices) {
-            let mut mix = SILENT_PAIR;
-            for vco in &mut vcos {
-                vco.step_host(220.0, 0.5, true, false, None, 0.31, &mut mix);
-            }
-            let (a, b) = kernel.push_pair(&mix);
-            vco_sink += a + b;
-        }
-        tv0.elapsed().as_secs_f64()
-    };
+    let (t_vco, vco_sink) = time_vcos(sr, frames * voices);
 
     let total = t_pic + t_dsp + t_lfo + t_voices;
     println!(

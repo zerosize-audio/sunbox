@@ -43,10 +43,7 @@ impl WaveFlash {
     #[must_use]
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     pub fn generate_cc0() -> Self {
-        let banks = vec![0u16; WAVE_BANKS * BANK_WORDS].into_boxed_slice();
-        let banks: Box<[u16; WAVE_BANKS * BANK_WORDS]> =
-            banks.try_into().expect("exact wave flash length");
-        let mut flash = Self { banks, cmd_state: 0 };
+        let mut flash = Self { banks: crate::boxed_words(0), cmd_state: 0 };
 
         let mut buf = [0.0f64; WAVE_LEN];
         for bank in 0..WAVE_BANKS {
@@ -64,11 +61,11 @@ impl WaveFlash {
                 }
                 let scale = (0.92 * 32_767.0) / peak;
                 let base = bank * BANK_WORDS + page_addr;
-                for i in 0..WAVE_LEN {
+                for (word, sample) in flash.banks[base..].iter_mut().zip(&buf) {
                     // TMS320C25 reads `(phase_hi & 0x00FF) + wave_base` (opcode 0x4E = AND),
                     // traversing index 0..=255 in canonical forward playback order.
-                    let v = (buf[i] * scale).clamp(-32_767.0, 32_767.0) as i16;
-                    flash.banks[base + i] = v as u16;
+                    let v = (sample * scale).clamp(-32_767.0, 32_767.0) as i16;
+                    *word = v as u16;
                 }
             }
         }
@@ -193,7 +190,7 @@ fn synthesize_wave(bank: usize, wave_id: usize, t: f64, out: &mut [f64; WAVE_LEN
                     // Band-limited triangle
                     let mut s = 0.0;
                     for k in 0..8 {
-                        let n = (2 * k + 1) as f64;
+                        let n = f64::from(2 * k + 1);
                         let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
                         s += sign * (n * ph).sin() / (n * n);
                     }
@@ -203,7 +200,7 @@ fn synthesize_wave(bank: usize, wave_id: usize, t: f64, out: &mut [f64; WAVE_LEN
                     // Classic rising warm sawtooth (Init Single default RCO wave, phase-aligned with VCOs)
                     let mut s = 0.0;
                     for n in 1..=20 {
-                        let nf = n as f64;
+                        let nf = f64::from(n);
                         s -= (nf * ph).sin() / nf;
                     }
                     s
@@ -212,7 +209,7 @@ fn synthesize_wave(bank: usize, wave_id: usize, t: f64, out: &mut [f64; WAVE_LEN
                     // Band-limited square
                     let mut s = 0.0;
                     for k in 0..10 {
-                        let n = (2 * k + 1) as f64;
+                        let n = f64::from(2 * k + 1);
                         s += (n * ph).sin() / n;
                     }
                     s
@@ -223,7 +220,7 @@ fn synthesize_wave(bank: usize, wave_id: usize, t: f64, out: &mut [f64; WAVE_LEN
                     let duty = 0.1 + 0.4 * (t * 3.0).fract();
                     let mut s = 0.0;
                     for n in 1..=16 {
-                        let nf = n as f64;
+                        let nf = f64::from(n);
                         let amp = (nf * duty * std::f64::consts::PI).sin() / nf.powf(tilt);
                         s += amp * (nf * ph).sin();
                     }
@@ -236,7 +233,7 @@ fn synthesize_wave(bank: usize, wave_id: usize, t: f64, out: &mut [f64; WAVE_LEN
                 let f2 = 5.0 + 14.0 * (1.0 - (2.0 * t - 1.0).abs());
                 let mut s = 0.6 * ph.sin();
                 for n in 2..=22 {
-                    let nf = n as f64;
+                    let nf = f64::from(n);
                     let g1 = (-0.35 * (nf - f1).powi(2)).exp();
                     let g2 = 0.65 * (-0.25 * (nf - f2).powi(2)).exp();
                     s += (g1 + g2) * (nf * ph).sin();
@@ -260,7 +257,7 @@ fn synthesize_wave(bank: usize, wave_id: usize, t: f64, out: &mut [f64; WAVE_LEN
             4 => {
                 let mut s = 0.0;
                 for n in 1..=12 {
-                    let nf = n as f64;
+                    let nf = f64::from(n);
                     let phase_sel = t * TAU * 2.0 + nf * 0.7;
                     let amp = (0.5 + 0.5 * phase_sel.cos()) / nf.sqrt();
                     s += amp * (nf * ph).sin();
@@ -288,7 +285,7 @@ fn synthesize_wave(bank: usize, wave_id: usize, t: f64, out: &mut [f64; WAVE_LEN
             _ => {
                 let mut s = 0.0;
                 for n in 1..=14 {
-                    let nf = n as f64;
+                    let nf = f64::from(n);
                     let env = (-0.18 * (nf - (1.0 + 10.0 * t)).powi(2)).exp();
                     s += (env + 0.12 / nf) * (nf * ph + 0.4 * nf * t).sin();
                 }

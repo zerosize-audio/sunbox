@@ -994,17 +994,12 @@ pub fn extract_ccs_from_words(words: &[u16; 64]) -> ([i32; NUM_CC_PARAMS], [i32;
             return i32::from(raw.saturating_sub(1).min(127));
         }
         let target = u32::from(raw);
-        let mut best_v = 0i32;
-        let mut best_err = u32::MAX;
-        for v in 0..=127u32 {
-            let w = (((v >> 3) + 1) * (v * 2)).max(1);
-            let err = w.abs_diff(target);
-            if err < best_err {
-                best_err = err;
-                best_v = v as i32;
-            }
-        }
-        best_v
+        (0..=127u8)
+            .min_by_key(|&v| {
+                let v = u32::from(v);
+                (((v >> 3) + 1) * (v * 2)).max(1).abs_diff(target)
+            })
+            .map_or(0, i32::from)
     };
     let lfo1_fast = (words[0x29] & 0x0010) == 0;
     let lfo2_fast = (words[0x29] & 0x1000) == 0;
@@ -1379,12 +1374,12 @@ mod tests {
             }
             worker.wake_rt();
 
-            let blocks = (19_200 / block_size as usize).max(10);
+            let blocks = (19_200 / block_size).max(10);
             let block_dur = Duration::from_secs_f64(f64::from(block_size) / 48_000.0);
             let mut underruns = 0usize;
             let mut peak = 0.0f32;
             let start = Instant::now();
-            for b in 0..blocks {
+            for block in 1..=blocks {
                 for _ in 0..block_size {
                     let ((l, r), u) = rs.next_frame(|| worker.pop_stereo());
                     if u {
@@ -1393,7 +1388,7 @@ mod tests {
                     peak = peak.max(l.abs()).max(r.abs());
                 }
                 worker.wake_rt();
-                let next_tick = start + block_dur * (b as u32 + 1);
+                let next_tick = start + block_dur * block;
                 if let Some(rem) = next_tick.checked_duration_since(Instant::now()) {
                     thread::sleep(rem);
                 }

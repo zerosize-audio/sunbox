@@ -54,16 +54,16 @@ fn audio_hot_path_performs_zero_heap_allocations() {
     let mut acc = 0.0f64;
     for i in 0..4_410u32 {
         // Sweep 110 Hz -> 2,400 Hz with a moving pulse width
-        let f = 110.0 + f64::from(i) * 0.52;
+        let freq = 110.0 + f64::from(i) * 0.52;
         let pw = 0.2 + 0.6 * (f64::from(i) / 4_410.0);
         let mut mix = SILENT_PAIR;
-        vco1.step_host(f, pw, true, true, None, 1.0, &mut mix);
-        vco2.step_host(f * 1.5, pw, true, true, Some(&vco1.sync_out), 1.0, &mut mix);
-        let (a, b) = kernel.push_pair(&mix);
-        acc += a + b;
+        vco1.step_host(freq, pw, true, true, None, 1.0, &mut mix);
+        vco2.step_host(freq * 1.5, pw, true, true, Some(&vco1.sync_out), 1.0, &mut mix);
+        let (first, second) = kernel.push_pair(&mix);
+        acc += first + second;
         lfo.step_sample(1.0 / 44_100.0);
-        let (l, r) = voice.step_sample(0.1, -0.1, 0.0, 0.0, [0.0; 2]);
-        acc += l + r;
+        let (left, right) = voice.step_sample(0.1, -0.1, 0.0, 0.0, [0.0; 2]);
+        acc += left + right;
     }
     COUNTING.store(false, Ordering::SeqCst);
     let standalone_allocs = ALLOCS.load(Ordering::SeqCst);

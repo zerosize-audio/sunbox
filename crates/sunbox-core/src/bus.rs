@@ -75,16 +75,7 @@ impl Hd44780Lcd {
     }
 
     fn latch(&mut self, rs: bool, data: u8) {
-        if !rs {
-            if data == 0x01 {
-                self.chars = [b' '; 48];
-                self.ddram_addr = 0;
-            } else if data == 0x02 {
-                self.ddram_addr = 0;
-            } else if (data & 0x80) != 0 {
-                self.ddram_addr = data & 0x7F;
-            }
-        } else {
+        if rs {
             let pos = if self.ddram_addr < 24 {
                 usize::from(self.ddram_addr)
             } else if (0x40..0x58).contains(&self.ddram_addr) {
@@ -96,6 +87,16 @@ impl Hd44780Lcd {
                 self.chars[pos] = data;
             }
             self.ddram_addr = self.ddram_addr.wrapping_add(1) & 0x7F;
+        } else {
+            match data {
+                0x01 => {
+                    self.chars = [b' '; 48];
+                    self.ddram_addr = 0;
+                }
+                0x02 => self.ddram_addr = 0,
+                0x80.. => self.ddram_addr = data & 0x7F,
+                _ => {}
+            }
         }
     }
 }
@@ -178,17 +179,9 @@ impl SunboxBus {
     /// Creates a new hardware bus with CC0 1.0 Wave Flash and 8 analog voices at `sample_rate_hz`.
     #[must_use]
     pub fn new(sample_rate_hz: f64) -> Self {
-        let fram = vec![0xFFFFu16; FRAM_WORDS]
-            .into_boxed_slice()
-            .try_into()
-            .expect("FRAM length");
-        let sram = vec![0x0000u16; 0x8000]
-            .into_boxed_slice()
-            .try_into()
-            .expect("SRAM length");
         Self {
-            fram,
-            sram,
+            fram: crate::boxed_words(0xFFFF),
+            sram: crate::boxed_words(0x0000),
             dsp: Tms320c25::new(),
             wave_flash: WaveFlash::generate_cc0(),
             lfo: LfoCoProc::new(),

@@ -6,6 +6,12 @@
 //!
 //! Gracefully skips when `SUNOS_202.MID` is not present (e.g. clean CI checkouts).
 
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+
 use std::time::Instant;
 
 use sunbox_core::loader::{FirmwareImage, discover_local_firmware};
@@ -347,7 +353,8 @@ fn firmware_receives_the_factory_preset_file_into_the_slots_the_importer_uses() 
     let presets = 0x5100;
     eng.send_midi(&dump[..5 + presets * 4]);
     run_midi(&mut eng, presets * 4);
-    assert!(eng.bus.sram[0x0500..0x0500 + presets] == words[..presets]);
+    let stored = &eng.bus.sram[0x0500..0x0500 + presets];
+    assert!(stored.iter().eq(&words[..presets]), "the presets must arrive unchanged");
 }
 
 #[test]
@@ -390,6 +397,9 @@ fn isolated_cb_spmp_vcos_and_tms320c25_rcos_both_sound_via_firmware_mixer_ccs() 
 
 #[test]
 fn polyphonic_realtime_benchmark_and_demo_wav() {
+    const TOTAL_FRAMES: usize = 88_200; // 2.0 seconds @ 44.1 kHz
+    const BLOCK: usize = 512;
+
     let Some(fw) = load_fw_or_skip() else {
         return;
     };
@@ -404,8 +414,6 @@ fn polyphonic_realtime_benchmark_and_demo_wav() {
     eng.note_on(0, 67, 94);
     eng.note_on(0, 71, 92);
 
-    const TOTAL_FRAMES: usize = 88_200; // 2.0 seconds @ 44.1 kHz
-    const BLOCK: usize = 512;
     let mut all_l = Vec::with_capacity(TOTAL_FRAMES);
     let mut all_r = Vec::with_capacity(TOTAL_FRAMES);
     let mut bl = [0.0f32; BLOCK];
@@ -417,7 +425,7 @@ fn polyphonic_realtime_benchmark_and_demo_wav() {
     while rendered < TOTAL_FRAMES {
         let n = (TOTAL_FRAMES - rendered).min(BLOCK);
         // Sweep filter cutoff smoothly every ~80 ms via real MIDI CC 14
-        if step % 7 == 0 {
+        if step.is_multiple_of(7) {
             let cc_val = 110u8.saturating_sub(((step / 7) * 4) as u8).max(25);
             eng.control_change(0, 14, cc_val);
         }
@@ -461,155 +469,158 @@ fn polyphonic_realtime_benchmark_and_demo_wav() {
     write_wav_16bit("target/sunbox_phase2_demo.wav", 44_100, &all_l, &all_r);
 }
 
+/// Serial decoding of LFO 1: start pulses after a zero LSB, waveforms 0x08..0x0C, speed and delay.
 #[test]
-fn modulation_lfo_routing_controllers_velocity_and_crackle_free_audio() {
-    let Some(fw) = load_fw_or_skip() else {
-        return;
-    };
-
-    // 1. Verify LFO 1 serial decoding (start pulses after 0-LSB, waveforms 0x08..0x0C, speed, delay)
-    {
-        let mut eng = SunboxEngine::new(44_100.0);
-        eng.load_firmware(&fw).expect("boot");
-        let frames_after_boot = eng.bus.lfo.frames_decoded;
-        // Set LFO 1 to square (CC 88 = 21), Speed = 50 (CC 29 = 50), no Delay (CC 59 = 0)
-        eng.control_change(0, 88, 21);
-        eng.control_change(0, 29, 50);
-        eng.control_change(0, 59, 0);
-        let mut l = vec![0.0f32; 4_410];
-        let mut r = vec![0.0f32; 4_410];
-        eng.render_stereo(&mut l, &mut r);
-        let mut min_lfo = 1e9f64;
-        let mut max_lfo = -1e9f64;
-        for _ in 0..44_100 {
-            eng.render_stereo(&mut l[..1], &mut r[..1]);
-            let (l1, _) = eng.bus.lfo.voice_outputs(0);
-            min_lfo = min_lfo.min(l1);
-            max_lfo = max_lfo.max(l1);
-        }
-        println!(
-            "[MOD-LFO] frames_boot={frames_after_boot}, frames_after_cc={}, LFO1 range=[{min_lfo:.4}, {max_lfo:.4}]",
-            eng.bus.lfo.frames_decoded
-        );
-        assert!(
-            frames_after_boot >= 16,
-            "expected >=16 LFO serial frames during boot, got {frames_after_boot}"
-        );
-        assert!(
-            min_lfo < -0.85 && max_lfo > 0.85,
-            "LFO 1 did not oscillate full range: [{min_lfo:.4}, {max_lfo:.4}]"
-        );
+fn lfo_1_swings_over_its_full_range() {
+    let Some(fw) = load_fw_or_skip() else { return };
+    let mut eng = SunboxEngine::new(44_100.0);
+    eng.load_firmware(&fw).expect("boot");
+    let frames_after_boot = eng.bus.lfo.frames_decoded;
+    // Set LFO 1 to square (CC 88 = 21), Speed = 50 (CC 29 = 50), no Delay (CC 59 = 0)
+    eng.control_change(0, 88, 21);
+    eng.control_change(0, 29, 50);
+    eng.control_change(0, 59, 0);
+    let mut l = vec![0.0f32; 4_410];
+    let mut r = vec![0.0f32; 4_410];
+    eng.render_stereo(&mut l, &mut r);
+    let mut min_lfo = 1e9f64;
+    let mut max_lfo = -1e9f64;
+    for _ in 0..44_100 {
+        eng.render_stereo(&mut l[..1], &mut r[..1]);
+        let (l1, _) = eng.bus.lfo.voice_outputs(0);
+        min_lfo = min_lfo.min(l1);
+        max_lfo = max_lfo.max(l1);
     }
+    println!(
+        "[MOD-LFO] frames_boot={frames_after_boot}, frames_after_cc={}, LFO1 range=[{min_lfo:.4}, {max_lfo:.4}]",
+        eng.bus.lfo.frames_decoded
+    );
+    assert!(
+        frames_after_boot >= 16,
+        "expected >=16 LFO serial frames during boot, got {frames_after_boot}"
+    );
+    assert!(
+        min_lfo < -0.85 && max_lfo > 0.85,
+        "LFO 1 did not oscillate full range: [{min_lfo:.4}, {max_lfo:.4}]"
+    );
+}
 
-    // 2. Verify Analog Routing Element 1 (LFO 1 × CONST -> VCF CUTOFF) audibly modulates filter!
-    {
-        let mut eng = SunboxEngine::new(44_100.0);
-        eng.load_firmware(&fw).expect("boot");
-        // Set Cutoff mid-dark (CC 14 = 52), LFO 1 square (CC 88 = 21), Speed ~5 Hz (CC 29 = 28), no Delay (CC 59 = 0)
-        eng.control_change(0, 14, 52);
-        eng.control_change(0, 88, 21);
-        eng.control_change(0, 29, 28);
-        eng.control_change(0, 59, 0);
-        // Exact UI CC sequence for R1: Slot 0, Src1 = LFO1 (idx 8 -> CC 9-8=1), Mod = CONST (idx 1 -> CC 9-1=8),
-        // Dest = CUTOFF (idx 5 -> CC 9-5=4), R1AMT = 120 (CC 40 = 120)
-        eng.control_change(0, 75, 0);
-        eng.control_change(0, 63, 8);
-        eng.control_change(0, 31, 1);
-        eng.control_change(0, 68, 4);
-        eng.control_change(0, 40, 120);
-        let mut settle_l = vec![0.0f32; 4_410];
-        let mut settle_r = vec![0.0f32; 4_410];
-        eng.render_stereo(&mut settle_l, &mut settle_r);
+/// Routing element 1 (LFO 1 × CONST -> VCF cutoff) must audibly move the filter.
+#[test]
+fn lfo_1_routed_to_the_cutoff_sweeps_the_filter() {
+    let Some(fw) = load_fw_or_skip() else { return };
+    let mut eng = SunboxEngine::new(44_100.0);
+    eng.load_firmware(&fw).expect("boot");
+    // Set Cutoff mid-dark (CC 14 = 52), LFO 1 square (CC 88 = 21), Speed ~5 Hz (CC 29 = 28), no Delay (CC 59 = 0)
+    eng.control_change(0, 14, 52);
+    eng.control_change(0, 88, 21);
+    eng.control_change(0, 29, 28);
+    eng.control_change(0, 59, 0);
+    // Exact UI CC sequence for R1: Slot 0, Src1 = LFO1 (idx 8 -> CC 9-8=1), Mod = CONST (idx 1 -> CC 9-1=8),
+    // Dest = CUTOFF (idx 5 -> CC 9-5=4), R1AMT = 120 (CC 40 = 120)
+    eng.control_change(0, 75, 0);
+    eng.control_change(0, 63, 8);
+    eng.control_change(0, 31, 1);
+    eng.control_change(0, 68, 4);
+    eng.control_change(0, 40, 120);
+    let mut settle_l = vec![0.0f32; 4_410];
+    let mut settle_r = vec![0.0f32; 4_410];
+    eng.render_stereo(&mut settle_l, &mut settle_r);
 
-        let v = &eng.bus.voices[0];
-        assert_eq!(v.latch[0] & 7, 7, "R1 Src1 must decode to hardware 7 (LFO1)");
-        assert_eq!(v.latch[5] & 7, 0, "R1 Mod must decode to hardware 0 (CONST)");
-        assert_eq!((!v.latch[5] >> 3) & 7, 4, "R1 Dest must decode to hardware 4 (CUTOFF)");
-        assert_eq!(v.latch[8] & 1, 0, "R1 must be active (off bit = 0)");
+    let v = &eng.bus.voices[0];
+    assert_eq!(v.latch[0] & 7, 7, "R1 Src1 must decode to hardware 7 (LFO1)");
+    assert_eq!(v.latch[5] & 7, 0, "R1 Mod must decode to hardware 0 (CONST)");
+    assert_eq!((!v.latch[5] >> 3) & 7, 4, "R1 Dest must decode to hardware 4 (CUTOFF)");
+    assert_eq!(v.latch[8] & 1, 0, "R1 must be active (off bit = 0)");
 
-        // Play note and measure spectral brightness modulation across 10 windows of 40 ms
-        eng.note_on(0, 48, 110);
-        let mut min_hf = 1e9f64;
-        let mut max_hf = 0.0f64;
-        let mut bl = vec![0.0f32; 1_764];
-        let mut br = vec![0.0f32; 1_764];
-        for win in 0..14 {
-            eng.render_stereo(&mut bl, &mut br);
-            if win >= 2 {
-                let h = hf_ratio(&bl);
-                min_hf = min_hf.min(h);
-                max_hf = max_hf.max(h);
-            }
+    // Play note and measure spectral brightness modulation across 10 windows of 40 ms
+    eng.note_on(0, 48, 110);
+    let mut min_hf = 1e9f64;
+    let mut max_hf = 0.0f64;
+    let mut bl = vec![0.0f32; 1_764];
+    let mut br = vec![0.0f32; 1_764];
+    for win in 0..14 {
+        eng.render_stereo(&mut bl, &mut br);
+        if win >= 2 {
+            let h = hf_ratio(&bl);
+            min_hf = min_hf.min(h);
+            max_hf = max_hf.max(h);
         }
-        println!(
-            "[MOD-ROUT] LFO1 × CONST -> CUTOFF: min_hf={min_hf:.4}, max_hf={max_hf:.4} (ratio={:.2}x)",
-            max_hf / min_hf.max(1e-6)
-        );
-        assert!(
-            max_hf > min_hf * 1.8,
-            "LFO1 -> CUTOFF routing did not audibly sweep filter brightness ({min_hf:.4}..{max_hf:.4})"
-        );
     }
+    println!(
+        "[MOD-ROUT] LFO1 × CONST -> CUTOFF: min_hf={min_hf:.4}, max_hf={max_hf:.4} (ratio={:.2}x)",
+        max_hf / min_hf.max(1e-6)
+    );
+    assert!(
+        max_hf > min_hf * 1.8,
+        "LFO1 -> CUTOFF routing did not audibly sweep filter brightness ({min_hf:.4}..{max_hf:.4})"
+    );
+}
 
-    // 3. Verify Velocity Matrix (lo = amount, hi = curve|dest) & Assignable Controller (Mod Wheel -> CUTOF)
-    {
-        let mut eng = SunboxEngine::new(44_100.0);
-        eng.load_firmware(&fw).expect("boot");
-        let mut w = eng.preset_words(0);
-        // Ctrl 1: CC 1 (Mod Wheel, hw=1) -> CUTOF (dest=0x13), curve=0 (lin), amount=+100
-        w[0x04] = (0x13u16 << 8) | (w[0x04] & 0xFF);
-        w[0x36] = (1u16 << 8) | 100u16;
-        // Vel 1: lo = amount (+100), hi = curve(0) | dest(0x13 = CUTOF)
-        w[0x2D] = (0x13u16 << 8) | 100u16;
-        w[0x13] = 0x0040; // dark base cutoff
-        eng.send_sysex_single_patch_live(0, &w);
-        let mut settle_l = vec![0.0f32; 4_410];
-        let mut settle_r = vec![0.0f32; 4_410];
-        eng.render_stereo(&mut settle_l, &mut settle_r);
+/// Velocity matrix (low byte = amount, high byte = curve and destination) and an assignable controller.
+#[test]
+fn mod_wheel_and_velocity_raise_the_cutoff_cv() {
+    let Some(fw) = load_fw_or_skip() else { return };
+    let mut eng = SunboxEngine::new(44_100.0);
+    eng.load_firmware(&fw).expect("boot");
+    let mut w = eng.preset_words(0);
+    // Ctrl 1: CC 1 (Mod Wheel, hw=1) -> CUTOF (dest=0x13), curve=0 (lin), amount=+100
+    w[0x04] = (0x13u16 << 8) | (w[0x04] & 0xFF);
+    w[0x36] = (1u16 << 8) | 0x64;
+    // Vel 1: lo = amount (+100), hi = curve(0) | dest(0x13 = CUTOF)
+    w[0x2D] = (0x13u16 << 8) | 0x64;
+    w[0x13] = 0x0040; // dark base cutoff
+    eng.send_sysex_single_patch_live(0, &w);
+    let mut settle_l = vec![0.0f32; 4_410];
+    let mut settle_r = vec![0.0f32; 4_410];
+    eng.render_stereo(&mut settle_l, &mut settle_r);
 
-        let cut_base = eng.bus.voices[0].cv[cv::CUTOF];
-        eng.control_change(0, 1, 120); // Mod Wheel up!
-        eng.render_stereo(&mut settle_l, &mut settle_r);
-        let cut_mw = eng.bus.voices[0].cv[cv::CUTOF];
-        println!("[MOD-CTRL] Mod Wheel CC1 -> CUTOF: base={cut_base} -> mw120={cut_mw}");
-        assert!(
-            cut_mw > cut_base + 1_000,
-            "Assignable Controller CC1 -> CUTOF did not raise hardware CV ({cut_base} -> {cut_mw})"
-        );
+    let cut_base = eng.bus.voices[0].cv[cv::CUTOF];
+    eng.control_change(0, 1, 120); // Mod Wheel up!
+    eng.render_stereo(&mut settle_l, &mut settle_r);
+    let cut_mw = eng.bus.voices[0].cv[cv::CUTOF];
+    println!("[MOD-CTRL] Mod Wheel CC1 -> CUTOF: base={cut_base} -> mw120={cut_mw}");
+    assert!(
+        cut_mw > cut_base + 1_000,
+        "Assignable Controller CC1 -> CUTOF did not raise hardware CV ({cut_base} -> {cut_mw})"
+    );
 
-        // Reset Mod Wheel and test soft vs hard velocity on Note On
-        eng.control_change(0, 1, 0);
-        eng.render_stereo(&mut settle_l, &mut settle_r);
-        eng.note_on(0, 60, 20);
-        eng.render_stereo(&mut settle_l, &mut settle_r);
-        let cut_soft = eng.bus.voices[0].cv[cv::CUTOF];
-        eng.note_off(0, 60, 0);
-        eng.render_stereo(&mut settle_l, &mut settle_r);
-        eng.note_on(0, 60, 125);
-        eng.render_stereo(&mut settle_l, &mut settle_r);
-        let cut_hard = eng.bus.voices[1].cv[cv::CUTOF];
-        println!("[MOD-VEL] Vel -> CUTOF: soft(v=20)={cut_soft} -> hard(v=125)={cut_hard}");
-        assert!(
-            cut_hard > cut_soft + 1_000,
-            "Velocity Matrix -> CUTOF did not modulate hardware CV ({cut_soft} -> {cut_hard})"
-        );
-    }
+    // Reset Mod Wheel and test soft vs hard velocity on Note On
+    eng.control_change(0, 1, 0);
+    eng.render_stereo(&mut settle_l, &mut settle_r);
+    eng.note_on(0, 60, 20);
+    eng.render_stereo(&mut settle_l, &mut settle_r);
+    let cut_soft = eng.bus.voices[0].cv[cv::CUTOF];
+    eng.note_off(0, 60, 0);
+    eng.render_stereo(&mut settle_l, &mut settle_r);
+    eng.note_on(0, 60, 125);
+    eng.render_stereo(&mut settle_l, &mut settle_r);
+    let cut_hard = eng.bus.voices[1].cv[cv::CUTOF];
+    println!("[MOD-VEL] Vel -> CUTOF: soft(v=20)={cut_soft} -> hard(v=125)={cut_hard}");
+    assert!(
+        cut_hard > cut_soft + 1_000,
+        "Velocity Matrix -> CUTOF did not modulate hardware CV ({cut_soft} -> {cut_hard})"
+    );
+}
 
-    // 4. Scan for digital crackling across templates, pitch bend across 1200 Hz, RCO modes, voice stealing
-    let assert_no_crackle = |label: &str, l: &[f32]| {
-        let mut max_diff = 0.0f32;
-        let mut spikes = 0usize;
-        for i in 1..l.len() {
-            let d = (l[i] - l[i - 1]).abs();
-            max_diff = max_diff.max(d);
-            if d > 0.25 {
-                spikes += 1;
-            }
+fn assert_no_crackle(label: &str, l: &[f32]) {
+    let mut max_diff = 0.0f32;
+    let mut spikes = 0usize;
+    for i in 1..l.len() {
+        let d = (l[i] - l[i - 1]).abs();
+        max_diff = max_diff.max(d);
+        if d > 0.25 {
+            spikes += 1;
         }
-        println!("[CRACKLE-OK] {label:26} RMS={:.4} max_diff={max_diff:.4} spikes={spikes}", rms(l));
-        assert_eq!(spikes, 0, "{label} had {spikes} crackle spikes (max_diff={max_diff:.4})");
-    };
+    }
+    println!("[CRACKLE-OK] {label:26} RMS={:.4} max_diff={max_diff:.4} spikes={spikes}", rms(l));
+    assert_eq!(spikes, 0, "{label} had {spikes} crackle spikes (max_diff={max_diff:.4})");
+}
 
+/// Scans the first four presets for digital crackling.
+#[test]
+fn the_first_presets_play_without_crackle() {
+    let Some(fw) = load_fw_or_skip() else { return };
     for p in 0..4u8 {
         let mut eng = SunboxEngine::new(44_100.0);
         eng.load_firmware(&fw).expect("boot");
@@ -623,28 +634,30 @@ fn modulation_lfo_routing_controllers_velocity_and_crackle_free_audio() {
         eng.render_stereo(&mut l, &mut r);
         assert_no_crackle(&format!("Template {p}"), &l[2_000..]);
     }
+}
 
-    // Pitch bend crossing 1200 Hz VCO range switch + voice stealing (24 notes)
-    {
-        let mut eng = SunboxEngine::new(44_100.0);
-        eng.load_firmware(&fw).expect("boot");
-        eng.control_change(0, 14, 127);
-        eng.control_change(0, 88, 37); // VCO1 4'
-        let mut settle = vec![0.0f32; 4_410];
-        let mut settle_r = vec![0.0f32; 4_410];
-        eng.render_stereo(&mut settle, &mut settle_r);
-        eng.note_on(0, 74, 110);
-        let mut l = Vec::new();
-        let mut bl = [0.0f32; 128];
-        let mut br = [0.0f32; 128];
-        for step in 0..100 {
-            let pb = ((step * 16_383) / 99) as u16;
-            eng.send_midi(&[0xE0, (pb & 0x7F) as u8, ((pb >> 7) & 0x7F) as u8]);
-            eng.render_stereo(&mut bl, &mut br);
-            l.extend_from_slice(&bl);
-        }
-        assert_no_crackle("PitchBend across 1200Hz", &l[1_000..]);
+/// Pitch bend across the VCO's 1200 Hz range switch.
+#[test]
+fn pitch_bend_across_the_range_switch_does_not_crackle() {
+    let Some(fw) = load_fw_or_skip() else { return };
+    let mut eng = SunboxEngine::new(44_100.0);
+    eng.load_firmware(&fw).expect("boot");
+    eng.control_change(0, 14, 127);
+    eng.control_change(0, 88, 37); // VCO1 4'
+    let mut settle = vec![0.0f32; 4_410];
+    let mut settle_r = vec![0.0f32; 4_410];
+    eng.render_stereo(&mut settle, &mut settle_r);
+    eng.note_on(0, 74, 110);
+    let mut l = Vec::new();
+    let mut bl = [0.0f32; 128];
+    let mut br = [0.0f32; 128];
+    for step in 0..100 {
+        let pb = ((step * 16_383) / 99) as u16;
+        eng.send_midi(&[0xE0, (pb & 0x7F) as u8, ((pb >> 7) & 0x7F) as u8]);
+        eng.render_stereo(&mut bl, &mut br);
+        l.extend_from_slice(&bl);
     }
+    assert_no_crackle("PitchBend across 1200Hz", &l[1_000..]);
 }
 
 fn write_wav_16bit(path: &str, sr: u32, left: &[f32], right: &[f32]) {
@@ -949,7 +962,7 @@ fn restart_does_not_change_the_level_of_a_note() {
     assert!((ratio - 1.0).abs() < 0.02, "Restart changed the note's level: {ratio:.4}");
 }
 
-/// JoMoX's filter tuning (Global -> Tune -> Filter): the firmware loads its "Filter Calib" patch
+/// `JoMoX`'s filter tuning (Global -> Tune -> Filter): the firmware loads its "Filter Calib" patch
 /// (`0x2D80`), C4 (MIDI 72) is held, and the self-oscillating filter is trimmed until it whistles
 /// one octave above VCO 1.
 #[test]

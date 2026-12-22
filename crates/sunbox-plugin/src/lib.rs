@@ -208,64 +208,8 @@ impl Plugin for SunboxPlugin {
                 if ev.timing() > sample_idx as u32 {
                     break;
                 }
-                match ev {
-                    NoteEvent::NoteOn {
-                        channel,
-                        note,
-                        velocity,
-                        ..
-                    } => {
-                        let vel = (velocity.clamp(0.0, 1.0) * 127.0).round() as u8;
-                        self.worker
-                            .shared
-                            .send_midi_rt([0x90 | (channel & 0x0F), note & 0x7F, vel.max(1)], 3);
-                    }
-                    NoteEvent::NoteOff {
-                        channel,
-                        note,
-                        velocity,
-                        ..
-                    } => {
-                        let vel = (velocity.clamp(0.0, 1.0) * 127.0).round() as u8;
-                        self.worker
-                            .shared
-                            .send_midi_rt([0x80 | (channel & 0x0F), note & 0x7F, vel], 3);
-                    }
-                    NoteEvent::MidiCC {
-                        channel,
-                        cc,
-                        value,
-                        ..
-                    } => {
-                        let v = (value.clamp(0.0, 1.0) * 127.0).round() as u8;
-                        self.worker
-                            .shared
-                            .send_midi_rt([0xB0 | (channel & 0x0F), cc & 0x7F, v], 3);
-                    }
-                    NoteEvent::MidiPitchBend { channel, value, .. } => {
-                        let raw = (value.clamp(0.0, 1.0) * 16_383.0).round() as u16;
-                        let lo = (raw & 0x7F) as u8;
-                        let hi = ((raw >> 7) & 0x7F) as u8;
-                        self.worker
-                            .shared
-                            .send_midi_rt([0xE0 | (channel & 0x0F), lo, hi], 3);
-                    }
-                    NoteEvent::MidiChannelPressure {
-                        channel, pressure, ..
-                    } => {
-                        let v = (pressure.clamp(0.0, 1.0) * 127.0).round() as u8;
-                        self.worker
-                            .shared
-                            .send_midi_rt([0xD0 | (channel & 0x0F), v, 0], 2);
-                    }
-                    NoteEvent::MidiProgramChange {
-                        channel, program, ..
-                    } => {
-                        self.worker
-                            .shared
-                            .send_midi_rt([0xC0 | (channel & 0x0F), program & 0x7F, 0], 2);
-                    }
-                    _ => {}
+                if let Some((bytes, len)) = midi_message(&ev) {
+                    self.worker.shared.send_midi_rt(bytes, len);
                 }
                 next_event = context.next_event();
             }
@@ -335,9 +279,51 @@ impl Vst3Plugin for SunboxPlugin {
 nih_export_clap!(SunboxPlugin);
 nih_export_vst3!(SunboxPlugin);
 
+/// The MIDI bytes the synth expects for a host event, and how many of the three are used.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn midi_message<S>(event: &NoteEvent<S>) -> Option<([u8; 3], u8)> {
+    let to_7_bit = |value: f32| (value.clamp(0.0, 1.0) * 127.0).round() as u8;
+    Some(match *event {
+        NoteEvent::NoteOn { channel, note, velocity, .. } => {
+            ([0x90 | (channel & 0x0F), note & 0x7F, to_7_bit(velocity).max(1)], 3)
+        }
+        NoteEvent::NoteOff { channel, note, velocity, .. } => {
+            ([0x80 | (channel & 0x0F), note & 0x7F, to_7_bit(velocity)], 3)
+        }
+        NoteEvent::MidiCC { channel, cc, value, .. } => {
+            ([0xB0 | (channel & 0x0F), cc & 0x7F, to_7_bit(value)], 3)
+        }
+        NoteEvent::MidiPitchBend { channel, value, .. } => {
+            let raw = (value.clamp(0.0, 1.0) * 16_383.0).round() as u16;
+            ([0xE0 | (channel & 0x0F), (raw & 0x7F) as u8, (raw >> 7) as u8], 3)
+        }
+        NoteEvent::MidiChannelPressure { channel, pressure, .. } => {
+            ([0xD0 | (channel & 0x0F), to_7_bit(pressure), 0], 2)
+        }
+        NoteEvent::MidiProgramChange { channel, program, .. } => {
+            ([0xC0 | (channel & 0x0F), program & 0x7F, 0], 2)
+        }
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_events_become_midi_bytes() {
+        let bytes = |event: NoteEvent<()>| midi_message(&event);
+        let note = |velocity| NoteEvent::NoteOn { timing: 0, voice_id: None, channel: 1, note: 60, velocity };
+        assert_eq!(bytes(note(1.0)), Some(([0x91, 60, 127], 3)));
+        assert_eq!(bytes(note(0.0)), Some(([0x91, 60, 1], 3)), "velocity 0 would mean note off");
+        let bend = |value| NoteEvent::MidiPitchBend { timing: 0, channel: 0, value };
+        assert_eq!(bytes(bend(0.5)), Some(([0xE0, 0, 0x40], 3)));
+        assert_eq!(bytes(bend(1.0)), Some(([0xE0, 0x7F, 0x7F], 3)));
+        let program = NoteEvent::MidiProgramChange { timing: 0, channel: 2, program: 5 };
+        assert_eq!(bytes(program), Some(([0xC2, 5, 0], 2)));
+        assert_eq!(bytes(NoteEvent::Choke { timing: 0, voice_id: None, channel: 0, note: 60 }), None);
+    }
 
     #[test]
     fn sunbox_skin_passes_wcag_contrast() {

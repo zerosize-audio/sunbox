@@ -569,12 +569,12 @@ impl XPoleFilter {
             self.last_base_oct = base_oct;
             self.last_pole_f = pole_f;
             dirty = true;
-            let fc0_base = (FILTER_BASE_HZ * fast_exp2((base_oct + pole_f[0] * 4.5).clamp(0.0, 11.35)))
+            let first_fc = (FILTER_BASE_HZ * fast_exp2((base_oct + pole_f[0] * 4.5).clamp(0.0, 11.35)))
                 .clamp(14.0, max_fc);
-            self.cached_g[0] = fast_tan((fc0_base * self.pole_tol[0]).min(max_fc) * pi_inv_fs_2x);
+            self.cached_g[0] = fast_tan((first_fc * self.pole_tol[0]).min(max_fc) * pi_inv_fs_2x);
             for p in 1..4 {
                 let fc_base = if pole_f[p].to_bits() == pole_f[0].to_bits() {
-                    fc0_base
+                    first_fc
                 } else {
                     (FILTER_BASE_HZ * fast_exp2((base_oct + pole_f[p] * 4.5).clamp(0.0, 11.35)))
                         .clamp(14.0, max_fc)
@@ -605,15 +605,6 @@ impl XPoleFilter {
                 0 | 4 => {
                     let k4 = r;
                     (-1.0, k4, 1.0 + 0.36 * k4)
-                }
-                2 => {
-                    let b0 = if lp0 { g[0] / (1.0 + g[0]) } else { 1.0 / (1.0 + g[0]) };
-                    let b1 = if lp1 { g[1] / (1.0 + g[1]) } else { 1.0 / (1.0 + g[1]) };
-                    let b2 = if lp2 { g[2] / (1.0 + g[2]) } else { 1.0 / (1.0 + g[2]) };
-                    let b3 = if lp3 { g[3] / (1.0 + g[3]) } else { 1.0 / (1.0 + g[3]) };
-                    let q_lin = (b0 * b1 * b2 * b3).max(1e-6);
-                    let k_raw = r;
-                    (1.0, k_raw.min(0.88 / q_lin), 1.0)
                 }
                 _ => {
                     let b0 = if lp0 { g[0] / (1.0 + g[0]) } else { 1.0 / (1.0 + g[0]) };
@@ -1303,18 +1294,17 @@ impl AnalogVoice {
     fn smooth_cv(&mut self, ch: usize) -> f64 {
         let target = self.cv_f[ch];
         let cur = self.cv_s[ch];
-        if target.to_bits() != cur.to_bits() {
-            let diff = target - cur;
-            let next = if diff.abs() < 1e-5 {
-                target
-            } else {
-                self.cv_smooth_a.mul_add(diff, cur)
-            };
-            self.cv_s[ch] = next;
-            next
-        } else {
-            cur
+        if target.to_bits() == cur.to_bits() {
+            return cur;
         }
+        let diff = target - cur;
+        let next = if diff.abs() < 1e-5 {
+            target
+        } else {
+            self.cv_smooth_a.mul_add(diff, cur)
+        };
+        self.cv_s[ch] = next;
+        next
     }
 
     /// Renders one stereo `(left, right)` host audio sample for this analog voice card.
@@ -1504,15 +1494,15 @@ impl AnalogVoice {
         // Routed signals add to the fixed Envelope 2 path, as at every other destination.
         // The gain follows the square of Envelope 2, fitted to a recording of "Snarussel".
         let vca_gain = (env2 * env2 * ve_amt + dest_mod[7] * ROUTING_VCA).clamp(0.0, 1.5);
-        let (vca0, vca1) = self.vca.process_pair(vcf0, vcf1, vca_gain);
+        let (amped0, amped1) = self.vca.process_pair(vcf0, vcf1, vca_gain);
 
         // 7. Single Voice-Level Polyphase Half-Band Decimator (`2× -> 1×`, `-92.5 dB`) & Smooth Pan.
-        let voice_sig = self.decim.decimate(vca0, vca1);
+        let voice_sig = self.decim.decimate(amped0, amped1);
 
-        let (pan_l_t, pan_r_t) = pan_lut()[usize::from(self.pan_cv)];
-        if pan_l_t.to_bits() != self.pan_l_s.to_bits() {
-            self.pan_l_s += self.cv_smooth_a * (pan_l_t - self.pan_l_s);
-            self.pan_r_s += self.cv_smooth_a * (pan_r_t - self.pan_r_s);
+        let (left_target, right_target) = pan_lut()[usize::from(self.pan_cv)];
+        if left_target.to_bits() != self.pan_l_s.to_bits() {
+            self.pan_l_s += self.cv_smooth_a * (left_target - self.pan_l_s);
+            self.pan_r_s += self.cv_smooth_a * (right_target - self.pan_r_s);
         }
         (voice_sig * self.pan_l_s, voice_sig * self.pan_r_s)
     }
@@ -1709,13 +1699,13 @@ mod tests {
 
     #[test]
     fn polyphase_halfband_decimator_flat_passband_and_90db_stopband() {
-        let mut d_pb = PolyphaseHalfBandDecimator::default();
+        let mut pass_decim = PolyphaseHalfBandDecimator::default();
         let mut pb = Vec::with_capacity(512);
-        let f_pb = 0.19; // 16.76 kHz @ 44.1 kHz (2x = 88.2 kHz)
+        let pass_freq = 0.19; // 16.76 kHz @ 44.1 kHz (2x = 88.2 kHz)
         for n in 0..768 {
-            let x0 = (std::f64::consts::TAU * f_pb * (2 * n) as f64).sin();
-            let x1 = (std::f64::consts::TAU * f_pb * (2 * n + 1) as f64).sin();
-            let y = d_pb.decimate(x0, x1);
+            let x0 = (std::f64::consts::TAU * pass_freq * f64::from(2 * n)).sin();
+            let x1 = (std::f64::consts::TAU * pass_freq * f64::from(2 * n + 1)).sin();
+            let y = pass_decim.decimate(x0, x1);
             if n >= 256 {
                 pb.push(y);
             }
@@ -1727,13 +1717,13 @@ mod tests {
             "passband gain deviated from 1.0: {gain_pb:.6}"
         );
 
-        let mut d_sb = PolyphaseHalfBandDecimator::default();
+        let mut stop_decim = PolyphaseHalfBandDecimator::default();
         let mut sb_peak = 0.0f64;
-        let f_sb = 0.31; // 27.34 kHz @ 44.1 kHz (well above Nyquist)
+        let stop_freq = 0.31; // 27.34 kHz @ 44.1 kHz (well above Nyquist)
         for n in 0..768 {
-            let x0 = (std::f64::consts::TAU * f_sb * (2 * n) as f64).sin();
-            let x1 = (std::f64::consts::TAU * f_sb * (2 * n + 1) as f64).sin();
-            let y = d_sb.decimate(x0, x1);
+            let x0 = (std::f64::consts::TAU * stop_freq * f64::from(2 * n)).sin();
+            let x1 = (std::f64::consts::TAU * stop_freq * f64::from(2 * n + 1)).sin();
+            let y = stop_decim.decimate(x0, x1);
             if n >= 256 {
                 sb_peak = sb_peak.max(y.abs());
             }
@@ -1837,7 +1827,7 @@ mod tests {
             let mut flt = XPoleFilter::new_seeded(99);
             flt.prepare_host_step(4.5, pole_f, l43, 1.0, pi_inv_2x, max_fc);
             for i in 0..4_000 {
-                let t = i as f64 / (2.0 * sr);
+                let t = f64::from(i) / (2.0 * sr);
                 let x = 2.0 * (std::f64::consts::TAU * 220.0 * t).sin();
                 let y = flt.step_2x(x, l43, 0.0);
                 assert!(
@@ -1864,8 +1854,8 @@ mod tests {
             flt.prepare_host_step(9.0, [0.0; 4], 0x0F, 0.15, pi_inv_2x, max_fc);
             let mut out = Vec::with_capacity(2048);
             for n in 0..3072 {
-                let x0 = amp * (std::f64::consts::TAU * f0 * (2 * n) as f64 / (2.0 * sr)).sin();
-                let x1 = amp * (std::f64::consts::TAU * f0 * (2 * n + 1) as f64 / (2.0 * sr)).sin();
+                let x0 = amp * (std::f64::consts::TAU * f0 * f64::from(2 * n) / (2.0 * sr)).sin();
+                let x1 = amp * (std::f64::consts::TAU * f0 * f64::from(2 * n + 1) / (2.0 * sr)).sin();
                 let vf0 = flt.step_2x(x0, 0x0F, 0.0);
                 let vf1 = flt.step_2x(x1, 0x0F, 0.0);
                 let (vc0, vc1) = vca.process_pair(vf0, vf1, 1.0);
@@ -1899,6 +1889,7 @@ mod tests {
     /// Of the 630-odd routings in the factory presets none uses an amount of 1..=27, so the
     /// amount does nothing there; the firmware's envelope tuning needs the full 3 octaves at 255.
     #[test]
+    #[expect(clippy::float_cmp, reason = "the gain must be exactly zero")]
     fn routing_amount_starts_near_28_and_rises_gently() {
         assert_eq!(routing_gain(0.0), 0.0);
         assert_eq!(routing_gain(28.0 / 255.0), 0.0);
@@ -1936,6 +1927,7 @@ mod tests {
     /// Manual, Routing: a signal sent to the VCA is added to Envelope 2 and is heard even when
     /// no key is held, unless an envelope is its modifier.
     #[test]
+    #[expect(clippy::float_cmp, reason = "the VCA must be exactly shut")]
     fn routing_into_the_vca_is_added_to_the_envelope() {
         let level = |modifier, gate| {
             let cvs = [(cv::VC1LV, 1.0), (cv::CUTOF, 1.0), (cv::VEAMT, 0.5), (cv::E2SUS, 1.0),

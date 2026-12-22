@@ -311,6 +311,10 @@ impl SunboxEngine {
     /// # Errors
     /// Returns an error if the firmware fails to reach OS ready state within the cycle budget.
     pub fn load_firmware(&mut self, fw: &FirmwareImage) -> Result<BootReport, String> {
+        /// Boot budget: 15 emulated seconds.
+        const MAX_BOOT_CYCLES: u64 = 60_000_000;
+        const CHUNK: u64 = 5_000;
+
         let t0 = Instant::now();
         self.booted = false;
         self.pic_cyc_acc = 0.0;
@@ -336,10 +340,7 @@ impl SunboxEngine {
         self.bus.set_tuning_hz(self.master_tuning_hz);
         self.cpu.reset();
 
-        // Execute genuine BIOS + OS boot (budget: 60M cycles = 15 emulated seconds).
-        const MAX_BOOT_CYCLES: u64 = 60_000_000;
-        const CHUNK: u64 = 5_000;
-
+        // Execute genuine BIOS + OS boot.
         let mut reached_main_loop = false;
         while self.cpu.cycles < MAX_BOOT_CYCLES {
             self.cpu.run_cycles(CHUNK, &mut self.bus);

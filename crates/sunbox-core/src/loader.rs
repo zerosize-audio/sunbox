@@ -125,16 +125,16 @@ impl FirmwareImage {
     }
 
     fn from_raw_bytes(raw: &[u8], source_sha256: String) -> Result<Self, LoadError> {
-        if raw.len() < OS_MIN_WORDS * 2 || raw.len() > FRAM_WORDS * 2 || raw.len() % 2 != 0 {
+        if raw.len() < OS_MIN_WORDS * 2 || raw.len() > FRAM_WORDS * 2 || !raw.len().is_multiple_of(2) {
             return Err(LoadError::ValidationFailed(format!(
                 "expected 65024..=65536 even raw bytes, got {}",
                 raw.len()
             )));
         }
 
-        let mut words = Box::new([0xFFFFu16; FRAM_WORDS]);
-        for (i, chunk) in raw.chunks_exact(2).enumerate() {
-            words[i] = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let mut words = crate::boxed_words::<FRAM_WORDS>(0xFFFF);
+        for (word, bytes) in words.iter_mut().zip(raw.as_chunks().0) {
+            *word = u16::from_le_bytes(*bytes);
         }
 
         if words[0x0000] != RESET_VECTOR_WORD {
@@ -222,17 +222,10 @@ pub fn discover_local_firmware() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let candidates = [
-        PathBuf::from("private-os/SUNOS_202.MID"),
-        PathBuf::from("../../private-os/SUNOS_202.MID"),
-        PathBuf::from("../private-os/SUNOS_202.MID"),
-    ];
-    for c in candidates {
-        if c.is_file() {
-            return Some(c);
-        }
-    }
-    None
+    ["private-os/SUNOS_202.MID", "../../private-os/SUNOS_202.MID", "../private-os/SUNOS_202.MID"]
+        .map(PathBuf::from)
+        .into_iter()
+        .find(|path| path.is_file())
 }
 
 /// Extracts every SysEx message (`F0 ... F7`) from a `.mid` SMF, raw `.syx`, or `.zip` holding
@@ -392,7 +385,7 @@ fn decode_sunbox_os_sysex(syx: &[u8]) -> Result<Vec<u8>, LoadError> {
         .position(|&b| b == 0xF7)
         .unwrap_or(syx.len());
     let payload = &syx[5..payload_end];
-    if payload.len() < OS_MIN_WORDS * 4 || payload.len() % 2 != 0 {
+    if payload.len() < OS_MIN_WORDS * 4 || !payload.len().is_multiple_of(2) {
         return Err(LoadError::InvalidSysEx(format!(
             "unexpected 7-bit payload length: {} bytes",
             payload.len()
@@ -443,9 +436,9 @@ fn extract_first_firmware_from_zip(data: &[u8]) -> Result<Vec<u8>, LoadError> {
             data_start.saturating_add(comp_size).min(data.len())
         };
 
-        let is_candidate = (name.ends_with(".mid")
-            || name.ends_with(".syx")
-            || name.ends_with(".bin"))
+        let is_candidate = Path::new(&name)
+            .extension()
+            .is_some_and(|ext| ["mid", "syx", "bin"].iter().any(|known| ext == *known))
             && !name.starts_with("__macosx/");
 
         if is_candidate {
