@@ -83,6 +83,6 @@ Tests that need JoMoX's files look for them in `private-os/`, which git ignores,
 
 ## License and credits
 
-The code is MIT or Apache-2.0, and the built-in waves are CC0. The VST3 build links [vst3-sys](https://github.com/RustAudio/vst3-sys), which is GPL-3.0, so that applies to VST3 binaries. The VCOs use [cb-spmp](https://github.com/zerosize-audio/cb-spmp), the editor [zerosize-ui](https://github.com/zerosize-audio/ui). Plugin framework: [nih-plug](https://github.com/robbert-vdh/nih-plug).
+The code is [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer, and the built-in waves are CC0. The VST3 build links [vst3-sys](https://github.com/RustAudio/vst3-sys), which is GPL-3.0, so that applies to VST3 binaries. The VCOs use [cb-spmp](https://github.com/zerosize-audio/cb-spmp), the editor [zerosize-ui](https://github.com/zerosize-audio/ui). Plugin framework: [nih-plug](https://github.com/robbert-vdh/nih-plug).
 
 This is an independent project, not affiliated with or endorsed by JoMoX. JoMoX and SunSyn are trademarks of JoMoX GmbH. Please get the OS, presets and waves from JoMoX and don't redistribute them with this plugin.
