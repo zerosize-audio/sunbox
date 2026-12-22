@@ -306,8 +306,8 @@ const CUTOFF_OCT: f64 = 10.0;
 /// Filter sweep (octaves) of Envelope 1 at full amount. Nothing in the firmware states it; the
 /// envelope is taken to drive the cutoff node over the same range as the cutoff CV. A narrower
 /// sweep leaves many factory basses that start from cutoff 0 below their own fundamental. The
-/// amount follows a square law: "Snarussel" (amount 122) recorded from the hardware starts about
-/// as bright as a sweep of 2.4 octaves, half of what a straight line gives.
+/// amount is linear: of five curves between powers 0.7 and 2 it fits recordings of five factory
+/// presets best, though by a small margin.
 const FILTER_ENV_OCT: f64 = 10.0;
 /// Resonance loop gain at full CV. Factory presets whose only sound source is the whistling filter
 /// ("Voltage 01/02", with pole 1 far above the others) need about 7; four equal poles need 4. The
@@ -330,7 +330,7 @@ const ROUTING_VCF_IN: f64 = 0.84;
 const ROUTING_VCA: f64 = 0.045;
 
 /// Gain of a routing element at amount `amt` (0..=1). Of the 630-odd routings in the factory
-/// presets none uses an amount below 28 of 255, so the element is shut there. The square law above
+/// presets none uses an amount below 28 of 255, so the element is shut there. The square law below
 /// is an estimate: a straight line would give string presets (amount 98) vibratos of an octave.
 #[inline(always)]
 fn routing_gain(amt: f64) -> f64 {
@@ -1482,7 +1482,7 @@ impl AnalogVoice {
 
         // 5. Native 2× 4-Pole Morphable X-Pole Discrete OTA-C VCF (simultaneous ZDF Newton).
         let base_oct = cut_cv * CUTOFF_OCT
-            + env1 * fe_amt * fe_amt * FILTER_ENV_OCT
+            + env1 * fe_amt * FILTER_ENV_OCT
             + self.key_oct * ky_trc
             + dest_mod[4] * CUTOFF_OCT;
         let pole_f = [p0_f, p1_f, p2_f, p3_f];
@@ -1988,16 +1988,16 @@ mod tests {
         assert!(level(0.7, 1.0) > 1e-2);
     }
 
-    /// Envelope 1 sweeps the filter over the whole cutoff range at full amount and over a quarter
-    /// of it at half amount.
+    /// Envelope 1 sweeps the filter over the whole cutoff range at full amount and over half of it
+    /// at half amount.
     #[test]
-    fn filter_envelope_amount_follows_a_square_law() {
+    fn filter_envelope_amount_is_linear() {
         let level = |cutoff, amount| {
             let cvs = [(cv::VC1LV, 0.5), (cv::VEAMT, 1.0), (cv::E2SUS, 1.0), (cv::E1SUS, 1.0),
                 (cv::CUTOF, cutoff), (cv::FEAMT, amount)];
             held_level(&cvs, 0, true, 0.0)
         };
-        for (amount, cutoff) in [(0.5, 0.25), (1.0, 1.0)] {
+        for (amount, cutoff) in [(0.5, 0.5), (1.0, 1.0)] {
             let ratio = level(0.0, amount) / level(cutoff, 0.0);
             assert!((ratio - 1.0).abs() < 0.02, "amount {amount}: {ratio:.3}");
         }
