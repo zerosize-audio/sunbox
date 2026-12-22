@@ -6,6 +6,10 @@ Sunbox is a VST3 and CLAP plugin that emulates the JoMoX SunSyn. It recreates th
 
 It isn't finished. The digital side runs the original code, but some analog settings, such as modulation strength and filter drive, are still estimates. Expect patches to come close to the hardware rather than match it.
 
+## Why I made it
+
+I always wanted to own a SunSyn, but financially it was never an option for me. The synth has a lot of analog components, and I had no unit to measure, so I scaled the controls by ear rather than against a physical device.
+
 ## Install
 
 There is no ready-made download yet, so for now you build it yourself. You need Rust 1.97 or newer:
