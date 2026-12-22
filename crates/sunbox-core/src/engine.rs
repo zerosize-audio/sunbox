@@ -1,0 +1,573 @@
+//! Top-level Sunbox Pure-Silicon Emulator Engine (`SunboxEngine`).
+//!
+//! Orchestrates:
+//! - Microchip PIC17C44 (`4.0 MHz` `F_cyc`) executing unmodified synth OS firmware
+//! - Texas Instruments TMS320C25 (`35.38 kHz` native loop) executing embedded 759-word RCO DSP
+//! - `PORTB<3>` 1-wire serial dual-LFO co-processor
+//! - 8× Discrete Analog Voice Cards powered by CB-SPMP VCO 1 & VCO 2
+
+use std::time::Instant;
+
+use crate::bus::SunboxBus;
+use crate::loader::FirmwareImage;
+use crate::pic17c44::{PIC_FCYC_HZ, Pic17c44};
+use crate::tms320c25::RCO_NATIVE_RATE_HZ;
+use crate::voice::{AnalogVoice, TanhAdaa};
+
+/// Diagnostic report returned after booting unmodified synth OS firmware on emulated silicon.
+#[derive(Debug, Clone)]
+pub struct BootReport {
+    /// Wall-clock milliseconds spent executing the boot sequence.
+    pub wall_ms: f64,
+    /// Total PIC17C44 `F_cyc` (4 MHz) cycles executed during boot.
+    pub pic_cycles: u64,
+    /// Emulated hardware milliseconds elapsed during boot.
+    pub emulated_ms: f64,
+    /// Two 24-character HD44780 LCD lines rendered by the firmware during boot.
+    pub lcd_lines: [String; 2],
+    /// True if the `"SunSyn Panel 1.0"` boot handshake completed cleanly.
+    pub panel_ok: bool,
+    /// True if the TMS320C25 RCO DSP firmware was downloaded and released from reset.
+    pub dsp_running: bool,
+    /// Number of 13-bit CV mux strobes latched on Voice 0 during boot.
+    pub voice0_cv_writes: u64,
+}
+
+/// Pure-silicon Sunbox synthesizer engine.
+#[derive(Clone)]
+pub struct SunboxEngine {
+    /// Main control CPU (Microchip PIC17C44 @ 16 MHz / 4 MIPS).
+    pub cpu: Pic17c44,
+    /// 64K × 16-bit external bus, NVRAM, TMS320C25 DSP, Wave Flash, LFOs, and 8 Analog Voices.
+    pub bus: SunboxBus,
+    sample_rate_hz: f64,
+    pic_cycles_per_sample: f64,
+    rco_frames_per_sample: f64,
+    pic_cyc_acc: f64,
+    rco_phase_acc: f64,
+    /// 5 Hz analog output DC-blocking high-pass state (L, R).
+    dc_x_prev: [f64; 2],
+    dc_y_prev: [f64; 2],
+    dc_coeff: f64,
+    /// ADAA1 stereo master analog summing-bus saturator (transparent below -4 dBFS, smooth glue above).
+    master_adaa: [TanhAdaa; 2],
+    /// Smoothed master volume gain (prevents zipper clicks on CC 7 / Master Vol sweeps).
+    master_vol_s: f64,
+    master_tuning_hz: f64,
+    booted: bool,
+    /// Stored contents of Single slot 0. The NVRAM slot itself doubles as the load buffer for
+    /// live edits ([`Self::send_sysex_single_patch_live`]), which must not destroy the preset.
+    preset0: [u16; 64],
+    /// Single patch most recently loaded through the firmware.
+    live_single: [u16; 64],
+}
+
+impl SunboxEngine {
+    /// Creates an unbooted engine at `sample_rate_hz` (compiles and renders silence cleanly
+    /// until a user-supplied synth OS image is loaded via [`Self::load_firmware`]).
+    #[must_use]
+    pub fn new(sample_rate_hz: f64) -> Self {
+        let sr = sample_rate_hz.max(8_000.0);
+        let mut eng = Self {
+            cpu: Pic17c44::new(),
+            bus: SunboxBus::new(sr),
+            sample_rate_hz: sr,
+            pic_cycles_per_sample: PIC_FCYC_HZ / sr,
+            rco_frames_per_sample: RCO_NATIVE_RATE_HZ / sr,
+            pic_cyc_acc: 0.0,
+            rco_phase_acc: 0.0,
+            dc_x_prev: [0.0; 2],
+            dc_y_prev: [0.0; 2],
+            dc_coeff: 0.9993,
+            master_adaa: [TanhAdaa::default(); 2],
+            master_vol_s: 0.56,
+            master_tuning_hz: 440.0,
+            booted: false,
+            preset0: [0; 64],
+            live_single: [0; 64],
+        };
+        eng.set_sample_rate(sr);
+        eng
+    }
+
+    /// Updates the host audio sample rate.
+    pub fn set_sample_rate(&mut self, sample_rate_hz: f64) {
+        let sr = sample_rate_hz.max(8_000.0);
+        self.sample_rate_hz = sr;
+        self.pic_cycles_per_sample = PIC_FCYC_HZ / sr;
+        self.rco_frames_per_sample = RCO_NATIVE_RATE_HZ / sr;
+        self.dc_coeff = (-std::f64::consts::TAU * 5.0 / sr).exp();
+        self.bus.set_sample_rate(sr);
+    }
+
+    /// Returns the configured host audio sample rate (Hz).
+    #[must_use]
+    pub const fn sample_rate(&self) -> f64 {
+        self.sample_rate_hz
+    }
+
+    /// Returns `true` once the unmodified synth OS firmware has booted into its main loop.
+    #[must_use]
+    pub const fn is_booted(&self) -> bool {
+        self.booted
+    }
+
+    /// Returns the count of currently sounding voices (`0..=8`).
+    #[must_use]
+    pub fn active_voices(&self) -> usize {
+        self.bus.voices.iter().filter(|v| v.is_sounding()).count()
+    }
+
+    /// Sets master A4 reference tuning in Hz (default `440.0`).
+    pub fn set_master_tuning_hz(&mut self, a4_hz: f64) {
+        self.master_tuning_hz = a4_hz.clamp(415.0, 466.0);
+        self.bus.set_tuning_hz(self.master_tuning_hz);
+    }
+
+    /// Reads the running firmware's live 64-word Single Patch edit buffer
+    /// (`0x8300..=0x831F` + `0x8400..=0x841F`).
+    #[must_use]
+    pub fn edit_buffer_words(&self) -> [u16; 64] {
+        let mut out = [0u16; 64];
+        out[0..32].copy_from_slice(&self.bus.sram[0x0300..0x0320]);
+        out[32..64].copy_from_slice(&self.bus.sram[0x0400..0x0420]);
+        out
+    }
+
+    /// Reads a Single preset slot (`0..=255`) from external SRAM (`0x8500 + p * 0x40`).
+    #[must_use]
+    pub fn preset_words(&self, program: u8) -> [u16; 64] {
+        if program == 0 {
+            return self.preset0;
+        }
+        let mut out = [0u16; 64];
+        let base = 0x0500 + usize::from(program) * 0x40;
+        out.copy_from_slice(&self.bus.sram[base..base + 64]);
+        out
+    }
+
+    /// Decodes the 12-character ASCII patch name from the active edit buffer (`0x841A..=0x841F`).
+    #[must_use]
+    pub fn edit_patch_name(&self) -> String {
+        decode_patch_name(&self.bus.sram[0x041A..=0x041F])
+    }
+
+    /// Decodes the 12-character ASCII patch name for preset slot `program` (`0..=255`).
+    #[must_use]
+    pub fn preset_patch_name(&self, program: u8) -> String {
+        decode_patch_name(&self.preset_words(program)[0x3A..])
+    }
+
+    /// Loads an external RCO Wave Flash binary (`1,048,576` bytes = 8 banks, or `131,072` bytes = bank 0).
+    ///
+    /// # Errors
+    /// Returns an error if the byte length is unsupported.
+    pub fn load_wave_rom_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        const FULL_BYTES: usize = crate::cc0_rom::WAVE_BANKS * crate::cc0_rom::BANK_WORDS * 2;
+        const ONE_BANK_BYTES: usize = crate::cc0_rom::BANK_WORDS * 2;
+        if bytes.len() == FULL_BYTES {
+            for (dst, chunk) in self
+                .bus
+                .wave_flash
+                .banks
+                .iter_mut()
+                .zip(bytes.chunks_exact(2))
+            {
+                *dst = u16::from_le_bytes([chunk[0], chunk[1]]);
+            }
+            Ok(())
+        } else if bytes.len() == ONE_BANK_BYTES {
+            for (dst, chunk) in self.bus.wave_flash.banks[..crate::cc0_rom::BANK_WORDS]
+                .iter_mut()
+                .zip(bytes.chunks_exact(2))
+            {
+                *dst = u16::from_le_bytes([chunk[0], chunk[1]]);
+            }
+            Ok(())
+        } else {
+            Err(format!(
+                "expected 1,048,576 bytes (8 banks) or 131,072 bytes (1 bank), got {} bytes",
+                bytes.len()
+            ))
+        }
+    }
+
+    /// Restores the open-license CC0 1.0 default 8-bank RCO Wave Flash.
+    pub fn reset_cc0_wave_rom(&mut self) {
+        self.bus.wave_flash = crate::cc0_rom::WaveFlash::generate_cc0();
+    }
+
+    /// Reads 256 canonical forward-order samples (`[-1.0, 1.0]`) for `(bank, wave_id)` directly
+    /// from the live TMS320C25 external Wave Flash.
+    #[must_use]
+    pub fn read_wave_samples(&self, bank: u8, wave_id: u8) -> [f32; 256] {
+        self.bus.wave_flash.read_wave_samples(bank, wave_id)
+    }
+
+    /// Hot-writes one 256-sample Q15 wave page into the live TMS320C25 external Wave Flash.
+    pub fn write_wave_page(&mut self, bank: u8, wave_id: u8, samples: &[i16; 256]) {
+        self.bus.wave_flash.write_wave_page(bank, wave_id, samples);
+    }
+
+    /// Exports all 8 banks (`1,048,576` bytes LE) of the live external Wave Flash.
+    #[must_use]
+    pub fn export_wave_rom_bytes(&self) -> Vec<u8> {
+        self.bus.wave_flash.to_le_bytes()
+    }
+
+    /// Reads a Multi preset slot (`0..=127`, 34 words) from external NVRAM (`0xC500 + m * 0x22`).
+    #[must_use]
+    pub fn multi_preset_words(&self, multi_idx: u8) -> [u16; 34] {
+        let mut out = [0u16; 34];
+        let base = 0x4500 + usize::from(multi_idx & 0x7F) * 0x22;
+        out.copy_from_slice(&self.bus.sram[base..base + 34]);
+        out
+    }
+
+    /// Stores a 64-word Single preset into battery-backed NVRAM slot `slot` (`0..=255`).
+    pub fn store_single_preset_words(&mut self, slot: u8, words: &[u16; 64]) {
+        if slot == 0 {
+            self.preset0 = *words;
+        }
+        self.write_nvram_single(slot, words);
+    }
+
+    /// Stores a 34-word Multi preset into battery-backed NVRAM slot `slot` (`0..=127`).
+    pub fn store_multi_preset_words(&mut self, slot: u8, words: &[u16; 34]) {
+        let base = 0x4500 + usize::from(slot & 0x7F) * 0x22;
+        self.bus.sram[base..base + 34].copy_from_slice(words);
+    }
+
+    /// Puts the stored Single preset 0 back into its NVRAM slot. Needed before the firmware
+    /// itself reads the slot (Program Change 0, or a Multi that references Single 0).
+    pub fn restore_preset0(&mut self) {
+        let words = self.preset0;
+        self.write_nvram_single(0, &words);
+    }
+
+    fn write_nvram_single(&mut self, slot: u8, words: &[u16; 64]) {
+        let base = 0x0500 + usize::from(slot) * 0x40;
+        self.bus.sram[base..base + 64].copy_from_slice(words);
+    }
+
+    /// Arms the PIC17C44 firmware's SysEx Bulk Receive gate (`0x25<7> = 1`, `0x26<3> = 0`,
+    /// identical to front-panel menu routine `0x55AA..=0x55AB`) without erasing any Wave Flash bank.
+    pub fn arm_sysex_bulk_receive(&mut self) {
+        self.cpu.gpr[0][0x25 - 0x20] |= 0x80;
+        self.cpu.gpr[0][0x26 - 0x20] &= !0x08;
+    }
+
+    /// Switches into Single mode (`0x22<0> = 0`), sets Bank A/B (`0x58<7> = slot >> 7`), and
+    /// triggers the running PIC17C44 firmware's real `Load Single` (`0x48E5`) via MIDI Program
+    /// Change (`0xC0 | ch, slot & 0x7F`) without overwriting NVRAM slot 0.
+    pub fn select_single_preset_live(&mut self, ch: u8, slot: u8) {
+        self.live_single = self.preset_words(slot);
+        if slot == 0 {
+            self.restore_preset0();
+        }
+        self.cpu.gpr[0][0x22 - 0x20] &= !0x01;
+        if (slot & 0x80) != 0 {
+            self.cpu.gpr[0][0x58 - 0x20] |= 0x80;
+        } else {
+            self.cpu.gpr[0][0x58 - 0x20] &= !0x80;
+        }
+        self.program_change(ch, slot & 0x7F);
+    }
+
+    /// Loads `words` through NVRAM slot 0 (`0x8500..=0x853F`; the stored preset 0 is kept) and sends a
+    /// real MIDI Program Change (`0xC0 | ch, 0x00`) through the PIC17C44 USART RX FIFO so the
+    /// unmodified OS v2.02 executes `0x48E5` (`Load Single`) in `< 1 ms` — unpacking all 64
+    /// words into PIC RAM, TMS320C25 DSP, LFOs, and all 8 analog voice cards without triggering
+    /// the 320 ms `F7` full-OS FRAM checksum stall (`0x0A09`) or erasing Wave Flash!
+    pub fn send_sysex_single_patch_live(&mut self, ch: u8, words: &[u16; 64]) {
+        // Ensure Single mode (0x22<0> = 0) and Bank A (0x58<7> = 0) so PC 0 loads 0x8500..0x853F.
+        self.cpu.gpr[0][0x22 - 0x20] &= !0x01;
+        self.cpu.gpr[0][0x58 - 0x20] &= !0x80;
+        self.live_single = *words;
+        self.write_nvram_single(0, words);
+        self.program_change(ch, 0);
+    }
+
+    /// Switches Single/Multi mode (`0x22<0>`) and, when `enabled` is true, updates Multi NVRAM
+    /// slot `multi_idx` (`0xC500 + m * 0x22`) and triggers the running PIC17C44 firmware's
+    /// real `Load Multi` routine (`0x49AE`) via MIDI Program Change (`0xC0 | ch, multi_idx`).
+    pub fn apply_multi_mode(&mut self, ch: u8, enabled: bool, multi_idx: u8, multi_words: &[u16; 34]) {
+        let m = multi_idx & 0x7F;
+        self.store_multi_preset_words(m, multi_words);
+        if enabled {
+            self.restore_preset0();
+            self.cpu.gpr[0][0x22 - 0x20] |= 0x01;
+            self.program_change(ch, m);
+        } else {
+            let words = self.live_single;
+            self.send_sysex_single_patch_live(ch, &words);
+        }
+    }
+
+    /// Loads unmodified synth OS firmware into FRAM, seeds factory-clean NVRAM, resets both
+    /// CPUs, and runs the genuine BIOS v1.00 -> OS v2.02 boot sequence until the OS enters its
+    /// playable main loop (`0x4003..=0x402A`) and finishes its initial 32-channel CV mux scan.
+    ///
+    /// # Errors
+    /// Returns an error if the firmware fails to reach OS ready state within the cycle budget.
+    pub fn load_firmware(&mut self, fw: &FirmwareImage) -> Result<BootReport, String> {
+        let t0 = Instant::now();
+        self.booted = false;
+        self.pic_cyc_acc = 0.0;
+        self.rco_phase_acc = 0.0;
+        self.dc_x_prev = [0.0; 2];
+        self.dc_y_prev = [0.0; 2];
+        self.master_adaa = [TanhAdaa::default(); 2];
+        self.master_vol_s = 0.56;
+
+        // Load unmodified OS words into FRAM and seed clean factory NVRAM/calibration.
+        self.bus.fram.copy_from_slice(&fw.words[..]);
+        self.bus.seed_factory_nvram();
+        self.preset0.copy_from_slice(&self.bus.sram[0x0500..0x0540]);
+        self.live_single = self.preset0;
+        self.bus.dsp = crate::tms320c25::Tms320c25::new();
+        self.bus.lfo = crate::lfo::LfoCoProc::new();
+        self.bus.lcd = crate::bus::Hd44780Lcd::default();
+        self.bus.mmio_writes = 0;
+        self.bus.active_voice_mask = 0;
+        for (i, v) in self.bus.voices.iter_mut().enumerate() {
+            *v = AnalogVoice::new(i, self.sample_rate_hz);
+        }
+        self.bus.set_tuning_hz(self.master_tuning_hz);
+        self.cpu.reset();
+
+        // Execute genuine BIOS + OS boot (budget: 60M cycles = 15 emulated seconds).
+        const MAX_BOOT_CYCLES: u64 = 60_000_000;
+        const CHUNK: u64 = 5_000;
+
+        let mut reached_main_loop = false;
+        while self.cpu.cycles < MAX_BOOT_CYCLES {
+            self.cpu.run_cycles(CHUNK, &mut self.bus);
+            if !self.bus.dsp.held_in_reset {
+                // Step TMS320C25 through its init (`0x0020..0x0045`) and into main loop.
+                self.bus.dsp.run_one_frame(&self.bus.wave_flash);
+            }
+            if self.cpu.os_active()
+                && self.bus.panel_handshake_done()
+                && (0x4003..=0x402A).contains(&self.cpu.pc)
+                && self.bus.voices[0].cv_write_count >= 32
+            {
+                reached_main_loop = true;
+                break;
+            }
+        }
+
+        if !reached_main_loop {
+            return Err(format!(
+                "synth OS boot did not reach ready state within {MAX_BOOT_CYCLES} cycles \
+                 (PC=0x{:04X}, os_active={}, panel_ok={}, dsp_reset={}, cv_writes={}, lcd={:?})",
+                self.cpu.pc,
+                self.cpu.os_active(),
+                self.bus.panel_handshake_done(),
+                self.bus.dsp.held_in_reset,
+                self.bus.voices[0].cv_write_count,
+                self.bus.lcd.lines()
+            ));
+        }
+
+        // Run one extra 32-channel CV scan + Master Vol ramp settling (~80 ms emulated)
+        // so Master Vol (`0x8002` ch 8) reaches target and all 8 voice CVs are settled.
+        let settle_end = self.cpu.cycles + 320_000;
+        while self.cpu.cycles < settle_end {
+            self.cpu.run_cycles(2_000, &mut self.bus);
+            if !self.bus.dsp.held_in_reset {
+                self.bus.dsp.run_one_frame(&self.bus.wave_flash);
+            }
+        }
+
+        self.booted = true;
+        #[allow(clippy::cast_precision_loss)]
+        let emulated_ms = (self.cpu.cycles as f64) * 1_000.0 / PIC_FCYC_HZ;
+        Ok(BootReport {
+            wall_ms: t0.elapsed().as_secs_f64() * 1_000.0,
+            pic_cycles: self.cpu.cycles,
+            emulated_ms,
+            lcd_lines: self.bus.lcd.lines(),
+            panel_ok: self.bus.panel_handshake_done(),
+            dsp_running: !self.bus.dsp.held_in_reset && self.bus.dsp.frame_count > 0,
+            voice0_cv_writes: self.bus.voices[0].cv_write_count,
+        })
+    }
+
+    /// Sends raw MIDI bytes (Note On/Off, CC, Program Change, Pitch Bend, SysEx, Clock)
+    /// into the PIC17C44 hardware USART RX FIFO at 31,250 bps.
+    pub fn send_midi(&mut self, bytes: &[u8]) {
+        self.cpu.enqueue_midi(bytes);
+    }
+
+    /// Helper: sends a MIDI Note On (`0x90 | ch, note, vel`) through the hardware USART.
+    pub fn note_on(&mut self, ch: u8, note: u8, velocity: u8) {
+        self.send_midi(&[0x90 | (ch & 0x0F), note & 0x7F, velocity & 0x7F]);
+    }
+
+    /// Helper: sends a MIDI Note Off (`0x80 | ch, note, vel`) through the hardware USART.
+    pub fn note_off(&mut self, ch: u8, note: u8, velocity: u8) {
+        self.send_midi(&[0x80 | (ch & 0x0F), note & 0x7F, velocity & 0x7F]);
+    }
+
+    /// Helper: sends a MIDI Control Change (`0xB0 | ch, cc, val`) through the hardware USART.
+    pub fn control_change(&mut self, ch: u8, cc: u8, value: u8) {
+        self.send_midi(&[0xB0 | (ch & 0x0F), cc & 0x7F, value & 0x7F]);
+    }
+
+    /// Helper: sends a MIDI Program Change (`0xC0 | ch, program`) through the hardware USART.
+    pub fn program_change(&mut self, ch: u8, program: u8) {
+        self.send_midi(&[0xC0 | (ch & 0x0F), program & 0x7F]);
+    }
+
+    /// Sends the live Sunbox Wave Bank Select SysEx (`F0 31 0D 79 <bank> F7`),
+    /// verified at `0x0AE5 -> 0x0B21`: selects RCO Wave Bank (`0..=7`) in PIC17C44 RAM `0x3B`
+    /// and arms bulk SysEx receive (`0x25<7> = 1`) on `F7` (`0x0A56`).
+    pub fn send_sysex_wave_bank(&mut self, bank: u8) {
+        self.send_midi(&[0xF0, 0x31, 0x0D, 0x79, bank & 0x07, 0xF7]);
+    }
+
+    /// Sends a Sunbox Preset Bank / NVRAM Bulk Dump SysEx (`F0 31 40 66 <ch> ... F7`),
+    /// preceded by the arming SysEx (`F0 31 0D 79 <bank> F7`) so `0x25<7>` is set by the
+    /// running PIC17C44 firmware (`0x0A74..=0x0AE4`), writing words sequentially starting at
+    /// `0x8500` (Single preset bank 0)!
+    pub fn send_sysex_preset_dump(&mut self, ch: u8, wave_bank: u8, words: &[u16]) {
+        self.send_sysex_wave_bank(wave_bank);
+        let mut msg = Vec::with_capacity(6 + words.len() * 4);
+        msg.extend_from_slice(&[0xF0, 0x31, 0x40, 0x66, ch & 0x0F]);
+        for &w in words {
+            // Verified at `0x0AC7..=0x0ACE`:
+            // - 0x2b: lo_msb, 0x2c: lo_lsb -> TABLATL (low byte)
+            // - 0x2d: hi_msb, 0x2e: hi_lsb -> TABLATH (high byte)
+            let lo = (w & 0xFF) as u8;
+            let hi = (w >> 8) as u8;
+            msg.push(lo >> 7);
+            msg.push(lo & 0x7F);
+            msg.push(hi >> 7);
+            msg.push(hi & 0x7F);
+        }
+        msg.push(0xF7);
+        self.send_midi(&msg);
+    }
+
+    /// Encodes and sends a Sunbox Direct External SRAM SysEx message
+    /// (`F0 31 3E 66 <ch> <addr_hi> <addr_lo> ... F7`) verified at `0x0AF0..=0x0B20`.
+    pub fn send_sysex_sram_write(&mut self, ch: u8, bus_addr: u16, words: &[u16]) {
+        let offset = bus_addr.saturating_sub(0x8000);
+        let addr_hi = ((offset >> 7) & 0x7F) as u8;
+        let addr_lo = (offset & 0x7F) as u8;
+        let mut msg = Vec::with_capacity(8 + words.len() * 4);
+        msg.extend_from_slice(&[0xF0, 0x31, 0x3E, 0x66, ch & 0x0F, addr_hi, addr_lo]);
+        for &w in words {
+            let hi = (w >> 8) as u8;
+            let lo = (w & 0xFF) as u8;
+            // Verified at `0x0A71` + `0x0B17`: byte 0x2b must be 0x31 (bit 0 = 1 -> hi<7>=1).
+            msg.push(0x31);
+            msg.push(hi & 0x3F);
+            msg.push(lo >> 7);
+            msg.push(lo & 0x7F);
+        }
+        msg.push(0xF7);
+        self.send_midi(&msg);
+    }
+
+    /// Renders `left.len().min(right.len())` stereo audio frames from the emulated silicon
+    /// (PIC17C44 + TMS320C25 + LFO co-processor + 8× CB-SPMP voice cards).
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn render_stereo(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let n = left.len().min(right.len());
+        if !self.booted {
+            left[..n].fill(0.0);
+            right[..n].fill(0.0);
+            return;
+        }
+
+        let sr = self.sample_rate_hz;
+        let dt = 1.0 / sr;
+        let dc_a = self.dc_coeff;
+
+        for i in 0..n {
+            // 1. Advance PIC17C44 at exact 4.000 MHz `F_cyc` ratio (~90.7 cycles/sample @ 44.1 kHz).
+            self.pic_cyc_acc += self.pic_cycles_per_sample;
+            let cyc_todo = self.pic_cyc_acc as u64;
+            if cyc_todo > 0 {
+                self.pic_cyc_acc -= cyc_todo as f64;
+                self.cpu.run_cycles(cyc_todo, &mut self.bus);
+            }
+
+            // 2. Advance TMS320C25 RCO DSP at exact 35,381.4 Hz native loop rate.
+            self.rco_phase_acc += self.rco_frames_per_sample;
+            while self.rco_phase_acc >= 1.0 {
+                self.rco_phase_acc -= 1.0;
+                self.bus.dsp.run_one_frame(&self.bus.wave_flash);
+            }
+            let rco_frac = self.rco_phase_acc as f32;
+
+            // 3. Advance 16-channel LFO co-processor.
+            self.bus.lfo.step_sample(dt);
+
+            // 4. Sum active Discrete Analog Voice Cards via active_voice_mask bitmask.
+            let mut sum_l = 0.0f64;
+            let mut sum_r = 0.0f64;
+            let mut mask = self.bus.active_voice_mask;
+            while mask != 0 {
+                let v = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let c1 = v * 2;
+                let c2 = c1 + 1;
+                let rco1 = f64::from(
+                    self.bus.dsp.dac_prev[c1]
+                        + rco_frac * (self.bus.dsp.dac_out[c1] - self.bus.dsp.dac_prev[c1]),
+                );
+                let rco2 = f64::from(
+                    self.bus.dsp.dac_prev[c2]
+                        + rco_frac * (self.bus.dsp.dac_out[c2] - self.bus.dsp.dac_prev[c2]),
+                );
+                let (lfo1, lfo2) = self.bus.lfo.voice_outputs(v);
+                let prev_saws = AnalogVoice::previous_voice_saws(&mut self.bus.voices, v);
+                let (vl, vr) = self.bus.voices[v].step_sample(rco1, rco2, lfo1, lfo2, prev_saws);
+                sum_l += vl;
+                sum_r += vr;
+                if self.bus.voices[v].is_fully_idle() {
+                    self.bus.active_voice_mask &= !(1u8 << v);
+                }
+            }
+
+            // 5. Analog Master Output Stage (Smoothed Master Vol `0x8002` ch 8 + 5 Hz DC block + ADAA1 bus glue).
+            let master_target = f64::from(self.bus.master_vol) * (1.0 / 255.0) * 0.56;
+            self.master_vol_s += (dt * 500.0).min(1.0) * (master_target - self.master_vol_s);
+            let master = self.master_vol_s;
+            let raw_l = sum_l * master;
+            let raw_r = sum_r * master;
+
+            let y_l = raw_l - self.dc_x_prev[0] + dc_a * self.dc_y_prev[0];
+            let y_r = raw_r - self.dc_x_prev[1] + dc_a * self.dc_y_prev[1];
+            self.dc_x_prev = [raw_l, raw_r];
+            self.dc_y_prev = [y_l, y_r];
+
+            left[i] = self.master_adaa[0].step(y_l) as f32;
+            right[i] = self.master_adaa[1].step(y_r) as f32;
+        }
+    }
+}
+
+fn decode_patch_name(words: &[u16]) -> String {
+    let mut s = String::with_capacity(words.len() * 2);
+    for &w in words {
+        let hi = (w >> 8) as u8;
+        let lo = (w & 0xFF) as u8;
+        for b in [hi, lo] {
+            if (0x20..=0x7E).contains(&b) {
+                s.push(b as char);
+            } else {
+                s.push(' ');
+            }
+        }
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        "Init Single".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}

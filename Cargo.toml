@@ -1,0 +1,53 @@
+# Workspace Cargo.toml for Sunbox.
+# Requires Rust >= 1.97 (edition 2024, resolver 3; zerosize-ui uses egui 0.31 matching nih_plug_egui).
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/sunbox-core",
+    "crates/sunbox-plugin",
+    "xtask",
+]
+exclude = ["vendor"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Shared Zerosize Audio line-art UI kit (egui 0.31, Geist + Geist Mono embedded).
+# Pin `rev = "..."` or `tag = "..."` before cutting a public release.
+zerosize-ui = { git = "https://github.com/zerosize-audio/ui.git", branch = "main" }
+
+# CB-SPMP v3 oscillators (exact Legendre moment projection) for Sunbox VCO 1 & VCO 2 per voice.
+cb-spmp = { package = "cb-spmp-handover", git = "https://github.com/zerosize-audio/cb-spmp.git", branch = "main" }
+
+# Plugin framework (patched to vendor/ for zoom-aware egui-baseview, HiDPI resize grip,
+# offline render mode reporting, and warning-free Rust 1.97 builds).
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["assert_process_allocs"] }
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+nih_plug_xtask = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+manual_midpoint = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+# Release builds strip debuginfo with the system `strip` by default; on current macOS the
+# stripped plugin dylib is rejected by dyld ("mis-aligned LINKEDIT string pool"). The
+# release profile carries no debuginfo of its own, so nothing is lost by not stripping.
+strip = "none"
+
+# egui-baseview that honours egui's zoom factor (vendor/egui-baseview/README.md), and
+# nih_plug / nih_plug_egui with public resize request, HiDPI-correct window resizing,
+# and offline render mode fixes (vendor/nih_plug_egui/README.md, vendor/nih_plug/README.md).
+[patch."https://github.com/BillyDM/egui-baseview.git"]
+egui-baseview = { path = "vendor/egui-baseview" }
+
+[patch."https://github.com/robbert-vdh/nih-plug.git"]
+nih_plug = { path = "vendor/nih_plug" }
+nih_plug_egui = { path = "vendor/nih_plug_egui" }

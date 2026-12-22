@@ -1,0 +1,390 @@
+# Sunbox — Parametric 3D Hardware CAD Model (Sculta-Pipe, millimeters, Z-up)
+#
+# Measured from the hardware's published specifications & product photos:
+#   - Overall dimensions: 470 mm (W) x 290 mm (D) x 170 mm (rear H) / 90 mm (front H)
+#   - Convertible desktop console / 19" 6RU rackmount sheet-steel enclosure
+#   - Satin-white folded steel faceplate (442 mm wide) + two 14 mm walnut side cheeks
+#   - 40 physical rotary knobs (35 synth + 4 soft controllers + 1 program encoder)
+#   - 43 tactile round pushbuttons, 2x24 character LCD, 3-digit 7-segment LED display
+#   - 85 status & 4x8 Routing System matrix LEDs
+#   - Rear panel: IEC AC inlet + power switch + fuse + voltage selector, PCMCIA slot,
+#     2x External In, MIDI Out/Thru/In, 8x Individual Voice Outs, Headphone, Stereo Out L/R
+#
+# Strict watertight verification:
+#   sculta eval --strict --scene \
+#     --out crates/sunbox-plugin/assets/sunbox_cad.glb \
+#     --draw cad/sunbox_blueprint.svg \
+#     cad/sunbox.sculta
+
+units("mm")
+
+# ---- Master Hardware Dimensions (mm) ----
+W_TOTAL       = 470.0
+T_CHEEK       = 14.0
+W_BODY        = W_TOTAL - 2.0 * T_CHEEK   # 442.0 mm steel enclosure width
+D_TOTAL       = 290.0                      # Y in [-145, +145] (-Y front, +Y rear)
+Y_FRONT       = -D_TOTAL / 2.0             # -145.0
+Y_BACK        =  D_TOTAL / 2.0             # +145.0
+Z_FOOT        = 4.0                        # Rubber feet height (z = 0..4)
+Z_CHASSIS_BOT = 10.0                       # Steel bottom tray underside
+H_FRONT       = 90.0                       # Front height at bend tangent
+H_REAR        = 170.0                      # Rear wall top height
+
+# Sloped faceplate plane from P_front = (-133.0, 88.0) to P_rear = (+145.0, 170.0)
+P_FRONT_Y = -133.0
+P_FRONT_Z = 88.0
+P_REAR_Y  = Y_BACK                         # +145.0
+P_REAR_Z  = H_REAR                         # 170.0
+SLOPE_DY  = P_REAR_Y - P_FRONT_Y           # 278.0 mm
+SLOPE_DZ  = P_REAR_Z - P_FRONT_Z           # 82.0 mm
+TILT_DEG  = atan2(SLOPE_DZ, SLOPE_DY) * 180.0 / pi   # 16.43 deg
+Y_MID     = (P_FRONT_Y + P_REAR_Y) / 2.0   # +6.0 mm
+Z_MID     = (P_FRONT_Z + P_REAR_Z) / 2.0   # 129.0 mm
+
+# Helper: extrude a 2D (y_world, z_world) side profile along world X in [x0, x1]
+def extrude_x(pts, x0, x1) = extrude2d(pts, x0, x1) | rot(90, 0, 0) | rot(0, 0, 90)
+
+# Helper: map local faceplate (u=right, v=up slope, w=outward normal) into world coordinates
+def to_panel(m) = m | rot(TILT_DEG, 0, 0) | move(0, Y_MID, Z_MID)
+
+# ---- 1. Sloped Sheet-Steel Chassis Body with Curved Front Lip & Cutouts ----
+# Smooth curved front apron bend (radius ~14 mm) from vertical front (-145, 73) to sloped top (-133, 88)
+_chassis_profile = [
+    (Y_FRONT,        Z_CHASSIS_BOT),
+    (Y_BACK,         Z_CHASSIS_BOT),
+    (Y_BACK,         H_REAR),
+    (P_FRONT_Y,      P_FRONT_Z),
+    (-137.0,         86.6),
+    (-140.5,         84.3),
+    (-143.1,         81.0),
+    (-144.6,         77.2),
+    (Y_FRONT,        73.0),
+]
+
+_chassis_raw = extrude_x(_chassis_profile, -W_BODY / 2.0, W_BODY / 2.0)
+
+# Front faceplate display cutouts (extend +5 mm above panel and -6 mm into panel)
+_lcd_cut  = to_panel(box(100.0, 22.0, 12.0, at=(-146.0, -48.0, -1.0)))
+_seg7_cut = to_panel(box(38.0,  19.0, 12.0, at=(   0.0, -80.0, -1.0)))
+
+# Rear panel cutouts (extend past Y_BACK = +145.0 by +5 mm for clean non-coplanar boolean)
+_iec_cut    = box(32.0, 14.0, 24.0, at=(-192.0, Y_BACK - 2.0, 52.0))
+_pwr_sw_cut = box(16.0, 14.0, 24.0, at=(-156.0, Y_BACK - 2.0, 52.0))
+_pcmcia_cut = box(60.0, 16.0, 9.0,  at=(-168.0, Y_BACK - 3.0, 108.0))
+
+# Rear jack bore positions (aligned to top-edge faceplate labels from official photo)
+_ext_in_xs   = [-115.0, -95.0]                                           # External In R, L
+_midi_xs     = [-74.0, -48.0, -22.0]                                     # MIDI Out, Thru, In
+_indiv_xs    = [14.0, 32.5, 51.0, 69.5, 88.0, 106.5, 125.0, 143.5]       # Individual Out 1..8
+_phones_xs   = [166.0]                                                   # Headphone
+_stereo_xs   = [193.0, 211.0]                                            # Stereo Out R, L
+_all_trs_xs  = _ext_in_xs + _indiv_xs + _phones_xs + _stereo_xs
+
+_Z_JACK_ROW  = 78.0
+_Z_MIDI_ROW  = 78.0
+
+_midi_cuts = [cyl(8.2, 14.0, segs=24, axis=y, at=(mx, Y_BACK - 2.0, _Z_MIDI_ROW)) for mx in _midi_xs]
+_trs_cuts  = [cyl(5.2, 14.0, segs=20, axis=y, at=(jx, Y_BACK - 2.0, _Z_JACK_ROW)) for jx in _all_trs_xs]
+
+# Rear upper ventilation louver slots (15 crisp cooling slots spanning rear upper bay)
+_vent_cuts = [box(16.0, 10.0, 4.0, at=(-175.0 + i * 25.0, Y_BACK - 1.0, 148.0)) for i in range(15)]
+
+chassis_body = _chassis_raw
+    | cut(_lcd_cut)
+    | cut(_seg7_cut)
+    | cut(_iec_cut)
+    | cut(_pwr_sw_cut)
+    | cut(_pcmcia_cut)
+    | cut(_midi_cuts)
+    | cut(_trs_cuts)
+    | cut(_vent_cuts)
+    | mat("faceplate_white", color=(0.949, 0.941, 0.925), metallic=0.12, roughness=0.42)
+    | flat()
+
+# ---- 2. Solid Hardwood Walnut Side Cheeks (Left & Right, 14 mm thick) ----
+# Follows sloped console profile with ~2.5 mm front/rear/top pride and integral foot tabs
+_cheek_profile = [
+    (Y_FRONT - 2.5,   Z_FOOT),
+    (Y_FRONT + 36.0,  Z_FOOT),
+    (Y_FRONT + 44.0,  Z_CHASSIS_BOT),
+    (Y_BACK - 44.0,   Z_CHASSIS_BOT),
+    (Y_BACK - 36.0,   Z_FOOT),
+    (Y_BACK + 2.5,    Z_FOOT),
+    (Y_BACK + 2.5,    H_REAR + 2.5),
+    (P_FRONT_Y - 1.5, P_FRONT_Z + 2.5),
+    (-138.5,          88.5),
+    (-142.8,          85.4),
+    (-145.8,          80.8),
+    (Y_FRONT - 2.5,   74.5),
+]
+
+_cheek_l = extrude_x(_cheek_profile, -W_TOTAL / 2.0, -W_BODY / 2.0 - 0.05) | bevel(outer_rim, 2.2, segs=2)
+_cheek_r = extrude_x(_cheek_profile,  W_BODY / 2.0 + 0.05, W_TOTAL / 2.0) | bevel(outer_rim, 2.2, segs=2)
+
+# Countersunk mounting screw recesses (4 per side cheek, matching 3/4 hardware photo)
+_screw_yz = [(-112.0, 34.0), (112.0, 34.0), (-92.0, 74.0), (108.0, 128.0)]
+_screw_cuts_l = [cyl(3.8, 6.0, segs=18, axis=x, at=(-W_TOTAL / 2.0 + 1.5, sy, sz)) for (sy, sz) in _screw_yz]
+_screw_cuts_r = [cyl(3.8, 6.0, segs=18, axis=x, at=( W_TOTAL / 2.0 - 1.5, sy, sz)) for (sy, sz) in _screw_yz]
+
+wood_cheeks = union([
+    _cheek_l | cut(_screw_cuts_l),
+    _cheek_r | cut(_screw_cuts_r),
+]) | mat("walnut_wood", color=(0.36, 0.21, 0.14), metallic=0.0, roughness=0.62) | flat()
+
+# Recessed dark steel side-cheek bolts
+cheek_screws = union(
+    [cyl(3.0, 2.0, segs=16, axis=x, at=(-W_TOTAL / 2.0 + 2.6, sy, sz)) for (sy, sz) in _screw_yz] +
+    [cyl(3.0, 2.0, segs=16, axis=x, at=( W_TOTAL / 2.0 - 2.6, sy, sz)) for (sy, sz) in _screw_yz]
+) | mat("screw_steel", color=(0.14, 0.14, 0.16), metallic=0.75, roughness=0.35) | flat()
+
+# ---- 3. Rubber Desktop Feet ----
+_foot_coords = [
+    (-W_BODY / 2.0 + 26.0, Y_FRONT + 28.0),
+    ( W_BODY / 2.0 - 26.0, Y_FRONT + 28.0),
+    (-W_BODY / 2.0 + 26.0, Y_BACK - 28.0),
+    ( W_BODY / 2.0 - 26.0, Y_BACK - 28.0),
+]
+feet = union([
+    cyl(11.0, Z_CHASSIS_BOT - 0.05, segs=20, at=(fx, fy, (Z_CHASSIS_BOT - 0.05) / 2.0))
+    for (fx, fy) in _foot_coords
+]) | mat("rubber_feet", color=(0.08, 0.08, 0.09), metallic=0.0, roughness=0.88) | flat()
+
+# ---- 4. 2x24 Character LCD Bezel & Recessed Screen ----
+_lcd_frame = box(106.0, 28.0, 2.4, at=(-146.0, -48.0, 1.25))
+    | bevel(top_rim, 0.6, segs=2)
+    | cut(box(98.0, 20.0, 8.0, at=(-146.0, -48.0, 1.25)))
+
+lcd_bezel = to_panel(_lcd_frame)
+    | mat("bezel_dark", color=(0.09, 0.09, 0.11), metallic=0.15, roughness=0.38)
+    | flat()
+
+lcd_screen = to_panel(box(97.0, 19.2, 2.0, at=(-146.0, -48.0, -3.5)))
+    | mat("lcd_green", color=(0.18, 0.34, 0.14), metallic=0.05, roughness=0.22)
+    | flat()
+
+# ---- 5. 3-Digit 7-Segment Program Display Bezel & Lit Digits ("002") ----
+_seg7_frame = box(44.0, 25.0, 2.4, at=(0.0, -80.0, 1.25))
+    | bevel(top_rim, 0.6, segs=2)
+    | cut(box(36.0, 17.0, 8.0, at=(0.0, -80.0, 1.25)))
+
+seg7_bezel = to_panel(_seg7_frame)
+    | mat("bezel_dark", color=(0.09, 0.09, 0.11), metallic=0.15, roughness=0.38)
+    | flat()
+
+seg7_window = to_panel(box(35.0, 16.2, 2.0, at=(0.0, -80.0, -3.8)))
+    | mat("seg7_glass", color=(0.12, 0.03, 0.04), metallic=0.05, roughness=0.18)
+    | flat()
+
+# Crisp 7-segment bars spelling "002" at u = -10.5, 0.0, +10.5 (v = -80.0), seated proud of seg7_window
+def seg_h(cx, cy) = to_panel(box(6.0, 1.3, 1.0, at=(cx, cy, -2.2)))
+def seg_v(cx, cy) = to_panel(box(1.3, 4.4, 1.0, at=(cx, cy, -2.2)))
+def digit_0(dx) = [
+    seg_h(dx, -74.6), seg_h(dx, -85.4),
+    seg_v(dx - 3.3, -77.3), seg_v(dx + 3.3, -77.3),
+    seg_v(dx - 3.3, -82.7), seg_v(dx + 3.3, -82.7),
+]
+def digit_2(dx) = [
+    seg_h(dx, -74.6), seg_h(dx, -80.0), seg_h(dx, -85.4),
+    seg_v(dx + 3.3, -77.3), seg_v(dx - 3.3, -82.7),
+]
+
+display_segs_lit = union(digit_0(-10.5) + digit_0(0.0) + digit_2(10.5))
+    | mat("seg7_red", color=(0.95, 0.14, 0.24), emissive=(0.95, 0.12, 0.22), emissive_strength=1.8, roughness=0.25)
+    | flat()
+
+# ---- 6. All 40 Physical Rotary Knobs (Exact Hardware Layout) ----
+# Closed revolve profile (starts & ends at r=0) for zero warnings and watertight geometry
+def sunbox_knob(u, v) = to_panel(
+    revolve([
+        (0.0,   0.05),
+        (8.3,   0.05),
+        (8.3,   2.4),
+        (7.9,   3.2),
+        (7.3,  15.2),
+        (6.4,  16.9),
+        (5.0,  17.5),
+        (0.0,  17.5),
+    ], segs=24) | move(u, v, 0.0)
+)
+
+_knob_coords = [
+    # Left column: Glide (1), Ext In (1), Noise (1)
+    (-161.0, 108.0),
+    ( -76.0, 108.0),
+    ( -76.0,  78.0),
+    # VCO 1 (3): Semitones, Pulsewidth, Level
+    (-161.0,  46.0), (-104.0,  46.0), ( -76.0,  46.0),
+    # VCO 2 (3): Detune, Pulsewidth, Level
+    (-161.0,  14.0), (-104.0,  14.0), ( -76.0,  14.0),
+    # RCO 1 & RCO 2 (2): Level I, Level II
+    (-133.0, -18.0), ( -76.0, -18.0),
+    # Lower-left Soft Controllers (4 incremental encoders)
+    (-188.0, -112.0), (-161.0, -112.0), (-133.0, -112.0), (-104.0, -112.0),
+    # Center column: Filter Top (4): Cutoff, Resonance, Env Amt, Key Track
+    ( -40.0, 108.0), ( -13.0, 108.0), (  14.0, 108.0), (  41.0, 108.0),
+    # Filter Poles (4): Pole 1, Pole 2, Pole 3, Pole 4
+    ( -40.0,  46.0), ( -13.0,  46.0), (  14.0,  46.0), (  41.0,  46.0),
+    # Filter Morph (1)
+    (   0.0,  14.0),
+    # Program Number Data Knob (1)
+    (  41.0, -112.0),
+    # Right column: VCA Env2 Amt (1), Phones (1), Master (1)
+    (  81.0, 108.0), ( 161.0, 108.0), ( 188.0, 108.0),
+    # ENV 1 Filter ADSR (4)
+    ( 108.0,  78.0), ( 134.0,  78.0), ( 161.0,  78.0), ( 188.0,  78.0),
+    # ENV 2 Amplifier ADSR (4)
+    ( 108.0,  46.0), ( 134.0,  46.0), ( 161.0,  46.0), ( 188.0,  46.0),
+    # LFO 1 Delay & Speed (2)
+    ( 108.0,  14.0), ( 134.0,  14.0),
+    # LFO 2 Delay & Speed (2)
+    ( 108.0, -18.0), ( 134.0, -18.0),
+]
+
+knobs = union([sunbox_knob(u, v) for (u, v) in _knob_coords])
+    | mat("knob_black", color=(0.10, 0.10, 0.12), metallic=0.22, roughness=0.32)
+    | flat()
+
+# ---- 7. All 43 Round Tactile Pushbuttons ----
+def sunbox_btn(u, v) = to_panel(
+    revolve([
+        (0.0,  0.05),
+        (4.1,  0.05),
+        (4.1,  3.4),
+        (3.4,  4.4),
+        (2.4,  4.8),
+        (0.0,  4.8),
+    ], segs=18) | move(u, v, 0.0)
+)
+
+_btn_coords = [
+    # Left column: Glide, Ext Gain, Sync, Restart 1, Noise Colour
+    (-188.0, 102.0), (-104.0, 102.0),
+    (-188.0,  72.0), (-161.0,  72.0), (-104.0,  72.0),
+    # VCO 1 & VCO 2 Range / Waveform
+    (-188.0,  40.0), (-133.0,  40.0),
+    (-188.0,   8.0), (-133.0,   8.0),
+    # RCO Edit I & II
+    (-161.0, -22.0), (-104.0, -22.0),
+    # Menu, 4 Soft Buttons, Page, Exit/Cancel
+    ( -76.0, -54.0),
+    (-188.0, -84.0), (-161.0, -84.0), (-133.0, -84.0), (-104.0, -84.0), ( -76.0, -84.0),
+    ( -76.0, -114.0),
+    # Center column: 4 Filter Structure buttons, Scene 1 & Scene 2
+    ( -40.0,  72.0), ( -13.0,  72.0), (  14.0,  72.0), (  41.0,  72.0),
+    ( -27.0,   8.0), (  27.0,   8.0),
+    # Program: Manual, Store, Type, Number Down/Up (staggered)
+    ( -40.0, -82.0), (  41.0, -82.0),
+    ( -40.0, -114.0), (  -6.0, -114.0), (   6.0, -108.0),
+    # Right column: Env 1 Polarity, LFO 1 Trigger/Wave, LFO 2 Trigger/Wave
+    (  81.0,  72.0),
+    (  81.0,   8.0), ( 161.0,   8.0),
+    (  81.0, -22.0), ( 161.0, -22.0),
+    # Routing System: Routing No + 4 staggered Up/Down selector pairs (8 buttons)
+    ( 134.0, -86.0),
+    (  75.0, -114.0), (  87.0, -108.0),
+    ( 102.0, -114.0), ( 114.0, -108.0),
+    ( 155.0, -114.0), ( 167.0, -108.0),
+    ( 182.0, -114.0), ( 194.0, -108.0),
+]
+
+buttons = union([sunbox_btn(u, v) for (u, v) in _btn_coords])
+    | mat("btn_charcoal", color=(0.13, 0.13, 0.15), metallic=0.12, roughness=0.45)
+    | flat()
+
+# ---- 8. Status LEDs & 4x8 Routing System Matrix LEDs (88 total: lit vs off) ----
+def sunbox_led(u, v) = to_panel(
+    cyl(1.5, 1.8, segs=12, at=(u, v, 0.95))
+)
+
+# Active / illuminated LEDs matching powered-on hardware reference photo
+_leds_lit_coords = [
+    (-188.0, 112.0), (-111.0, 112.0),                         # Glide, Ext In lo
+    (-188.0,  82.0), (-109.0,  82.0),                         # Sync, Noise Pink
+    (-188.0,  51.0), (-138.0,  51.0), (-128.0,  51.0),        # VCO1 8', Saw+Pulse
+    (-188.0,  19.0), (-138.0,  19.0),                         # VCO2 8', Saw
+    ( -81.0, -72.0),                                          # Page 1-4
+    ( -45.0,  82.0), ( -18.0,  82.0), (   9.0,  82.0), (  36.0,  82.0),  # Filter Poles 1..4 Lo
+    ( -45.0, -104.0),                                         # Program Single
+    (  76.0,  82.0),                                          # Env 1 +
+    ( 168.0,  19.0), ( 175.0, -11.0),                         # LFO1 Tri, LFO2 Sqr
+    ( 124.0, -74.0),                                          # Routing No 1
+    (  81.0, -86.0), ( 108.0, -56.0), ( 161.0, -68.0), ( 188.0, -50.0),  # Routing 1 active path
+]
+
+# Inactive LEDs across panels + remaining Routing Matrix 4x8 grid
+_leds_off_panel = [
+    (-104.0, 112.0), ( -97.0, 112.0),                         # Ext In Mid/Hi
+    (-161.0,  82.0), ( -99.0,  82.0),                         # Restart, Noise White
+    # VCO1 Range remaining 4 LEDs
+    (-202.0,  51.0), (-195.0,  51.0), (-181.0,  51.0), (-174.0,  51.0),
+    # VCO2 Range remaining 4 LEDs + Pulse
+    (-202.0,  19.0), (-195.0,  19.0), (-181.0,  19.0), (-174.0,  19.0), (-128.0, 19.0),
+    # Page 5-8
+    ( -71.0, -72.0),
+    # Filter Pole Hi LEDs (4) + Scene 1/2 LEDs + Manual/Store/Multi LEDs
+    ( -35.0,  82.0), (  -8.0,  82.0), (  19.0,  82.0), (  46.0,  82.0),
+    ( -27.0,  19.0), (  27.0,  19.0),
+    ( -40.0, -72.0), (  41.0, -72.0), ( -35.0, -104.0),
+    # Env 1 -, LFO 1 Trigger + 4 other waves, LFO 2 Trigger + 4 other waves
+    (  86.0,  82.0),
+    (  81.0,  19.0), ( 154.0,  19.0), ( 161.0,  19.0), ( 175.0,  19.0), ( 182.0,  19.0),
+    (  81.0, -11.0), ( 154.0, -11.0), ( 161.0, -11.0), ( 168.0, -11.0), ( 182.0, -11.0),
+    # Routing No 2, 3, 4 LEDs
+    ( 131.0, -74.0), ( 138.0, -74.0), ( 145.0, -74.0),
+]
+
+# Remaining 28 off LEDs in the 4x8 Routing Matrix (rows y = -44, -50, -56, -62, -68, -74, -80, -86)
+_leds_off_routing = [
+    # Col 1 (u = 81, lit is -86)
+    ( 81.0, -44.0), ( 81.0, -50.0), ( 81.0, -56.0), ( 81.0, -62.0), ( 81.0, -68.0), ( 81.0, -74.0), ( 81.0, -80.0),
+    # Col 2 (u = 108, lit is -56)
+    (108.0, -44.0), (108.0, -50.0), (108.0, -62.0), (108.0, -68.0), (108.0, -74.0), (108.0, -80.0), (108.0, -86.0),
+    # Col 3 (u = 161, lit is -68)
+    (161.0, -44.0), (161.0, -50.0), (161.0, -56.0), (161.0, -62.0), (161.0, -74.0), (161.0, -80.0), (161.0, -86.0),
+    # Col 4 (u = 188, lit is -50)
+    (188.0, -44.0), (188.0, -56.0), (188.0, -62.0), (188.0, -68.0), (188.0, -74.0), (188.0, -80.0), (188.0, -86.0),
+]
+
+leds_lit = union([sunbox_led(u, v) for (u, v) in _leds_lit_coords])
+    | mat("led_red_lit", color=(0.96, 0.16, 0.24), emissive=(0.96, 0.14, 0.22), emissive_strength=2.0, roughness=0.20)
+    | flat()
+
+leds_off = union([sunbox_led(u, v) for (u, v) in (_leds_off_panel + _leds_off_routing)])
+    | mat("led_off", color=(0.36, 0.12, 0.16), metallic=0.05, roughness=0.35)
+    | flat()
+
+# ---- 9. Rear Panel I/O: TRS Jacks, 5-pin DIN MIDI, PCMCIA Slot, IEC Power ----
+# 1/4" TRS jack bushing + hex nut collar
+def trs_jack(jx) = union([
+    pipe(5.0, 3.2, 5.2, segs=20) | rot(90, 0, 0) | move(jx, Y_BACK + 2.65, _Z_JACK_ROW),
+    pipe(6.4, 4.9, 2.4, segs=6)  | rot(90, 0, 0) | move(jx, Y_BACK + 1.25, _Z_JACK_ROW),
+])
+
+# 5-pin DIN MIDI metal shroud ring
+def midi_jack(mx) = pipe(7.8, 6.2, 3.6, segs=24) | rot(90, 0, 0) | move(mx, Y_BACK + 1.85, _Z_MIDI_ROW)
+
+# IEC C14 AC inlet body + 3 recessed power prongs + rocker switch + fuse cap + PCMCIA bezel/eject
+_iec_housing = box(31.0, 8.0, 23.0, at=(-192.0, Y_BACK - 4.1, 52.0))
+    | cut(box(24.0, 8.0, 16.0, at=(-192.0, Y_BACK - 1.5, 52.0)))
+_iec_prongs = [
+    box(2.0, 6.0, 4.2, at=(-198.5, Y_BACK - 2.0, 50.0)),
+    box(2.0, 6.0, 4.2, at=(-185.5, Y_BACK - 2.0, 50.0)),
+    box(2.0, 6.0, 4.2, at=(-192.0, Y_BACK - 2.0, 55.2)),
+]
+_pwr_rocker = box(14.0, 6.0, 22.0, at=(-156.0, Y_BACK + 3.05, 52.0)) | bevel(all, 1.0, segs=1)
+_fuse_cap   = cyl(6.2, 4.4, segs=20, axis=y, at=(-134.0, Y_BACK + 2.25, 52.0)) | bevel(outer_rim, 0.8, segs=1)
+_pcmcia_bezel = box(64.0, 2.2, 13.0, at=(-168.0, Y_BACK + 1.15, 108.0))
+    | cut(box(58.0, 6.0, 7.5, at=(-168.0, Y_BACK + 1.15, 108.0)))
+_pcmcia_eject = box(6.5, 5.5, 5.5, at=(-131.0, Y_BACK + 2.8, 108.0)) | bevel(all, 0.6, segs=1)
+
+# Rear serial / regulatory badge plate (lower right rear)
+_rear_badge = box(62.0, 1.2, 24.0, at=(172.0, Y_BACK + 0.65, 36.0))
+
+rear_jacks = union(
+    [trs_jack(jx) for jx in _all_trs_xs] +
+    [midi_jack(mx) for mx in _midi_xs]
+) | mat("rear_nickel", color=(0.76, 0.77, 0.80), metallic=0.90, roughness=0.25) | flat()
+
+rear_power_pcmcia = union(
+    [_iec_housing, _pwr_rocker, _fuse_cap, _pcmcia_bezel, _pcmcia_eject, _rear_badge] + _iec_prongs
+) | mat("rear_plastic", color=(0.11, 0.11, 0.13), metallic=0.15, roughness=0.52) | flat()
