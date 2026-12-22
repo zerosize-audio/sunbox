@@ -3,16 +3,20 @@
 //! Hardware interface driven exclusively by the running PIC17C44 firmware:
 //! - 32-channel 13-bit S&H CV Multiplexer (`0x8040 + v*8 + 0`, strobed via `0x43<5>`).
 //! - 10-byte Digital Control Latches (`0x8040 + v*8 + 1..5`, Bank1 `0x42..=0x4B` per voice).
-//! - VCO 1 & VCO 2 rendered by `cb-spmp` ([`crate::vco`]): exact Legendre moments of each
-//!   waveform, mixed per voice and filtered by one 32-tick kernel at 2× host rate.
-//! - 4-Pole Morphable X-Pole Analog VCF (per-pole LP/HP switch + per-pole cutoff offset).
+//! - VCO 1 & VCO 2 from `cb-spmp` ([`crate::vco`]): the continuous waveforms with their edges at
+//!   exact times, mixed per voice.
+//! - 4-Pole Morphable X-Pole Analog VCF (per-pole LP/HP switch + per-pole cutoff offset) and VCA,
+//!   both solved in continuous time ([`crate::vcf`]) and band-limited once, behind the VCA.
 //! - 2 Analog RC Envelopes (Env 1 -> Filter/Routing, Env 2 -> VCA/Routing).
 //! - 4 Analog Routing Elements: `(Src1 + Src2) * Mod * RnAMT -> Dest`.
 //! - Analog VCA & Stereo Pan (driven by Global CV Mux `0x8002` ch `0..7`).
 
 use std::sync::OnceLock;
 
-use crate::vco::{SILENT_PAIR, SpmpKernel, SpmpVco};
+use exco::Excitation;
+
+use crate::vcf::{Cv, Vcf};
+use crate::vco::{SILENT_PAIR, SpmpVco};
 
 /// Number of analog voices.
 pub const NUM_VOICES: usize = 8;
@@ -150,40 +154,6 @@ pub(crate) fn fast_tanh_hi(x: f64) -> f64 {
     }
 }
 
-/// 4-lane `fast_tanh_hi` for the 4 OTA-C filter cells: takes a single zero-division
-/// SIMD-vectorizable Chebyshev path whenever all 4 differential voltages are inside `[-0.65, 0.65]`.
-#[inline(always)]
-fn fast_tanh_4(x: [f64; 4]) -> [f64; 4] {
-    const P0: f64 = 9.999_999_938_484_44e-1;
-    const P1: f64 = -3.333_322_825_276_861e-1;
-    const P2: f64 = 1.333_039_599_723_321_6e-1;
-    const P3: f64 = -5.366_401_975_872_648e-2;
-    const P4: f64 = 2.041_179_989_876_155_3e-2;
-    const P5: f64 = -5.465_067_507_765_295e-3;
-
-    let max_ax = x[0].abs().max(x[1].abs()).max(x[2].abs()).max(x[3].abs());
-    if max_ax <= 0.65 {
-        let mut out = [0.0; 4];
-        for i in 0..4 {
-            let xi = x[i];
-            let s = xi * xi;
-            out[i] = xi
-                * s.mul_add(
-                    s.mul_add(s.mul_add(s.mul_add(s.mul_add(P5, P4), P3), P2), P1),
-                    P0,
-                );
-        }
-        out
-    } else {
-        [
-            fast_tanh_hi(x[0]),
-            fast_tanh_hi(x[1]),
-            fast_tanh_hi(x[2]),
-            fast_tanh_hi(x[3]),
-        ]
-    }
-}
-
 /// Zero-`libm`, overflow-safe first antiderivative of `tanh(x)`: `F1(x) = ln(cosh(x))`
 /// (`< 6.5e-11` accuracy across `(-∞, +∞)`).
 #[inline(always)]
@@ -260,7 +230,7 @@ impl TanhAdaa {
 /// (relative error `< 3e-9`, zero `libm::powf` calls on the audio hot path). [`TanhAdaa`]
 /// divides differences of this function by small steps, so it must not jump between octaves.
 #[inline(always)]
-fn fast_exp2(x: f64) -> f64 {
+pub(crate) fn fast_exp2(x: f64) -> f64 {
     let x = x.clamp(-64.0, 64.0);
     let nearest = (x + 0.5).floor();
     #[allow(clippy::cast_possible_truncation)]
@@ -277,14 +247,6 @@ fn fast_exp2(x: f64) -> f64 {
     pow2_k * poly
 }
 
-/// Fast rational `tan(x)` for `x ∈ [0, 1.42]` (cutoff `0..0.45 * fs`), accurate to `< 2e-5`.
-#[inline(always)]
-fn fast_tan(x: f64) -> f64 {
-    let x2 = x * x;
-    x * (135_135.0 - x2 * (17_325.0 - 378.0 * x2))
-        / (135_135.0 - x2 * (62_370.0 - x2 * (3_150.0 - 28.0 * x2)))
-}
-
 /// Fast `1 - exp(-dt / tau)` using Padé `[2/2]` on `u = dt / tau` (accurate for all audio rates).
 #[inline(always)]
 fn fast_one_minus_exp_neg(u: f64) -> f64 {
@@ -297,10 +259,6 @@ fn fast_one_minus_exp_neg(u: f64) -> f64 {
     (num / den).clamp(0.0, 1.0)
 }
 
-/// Filter pole frequency (Hz) with every cutoff CV at 0. Trimmed as JoMoX tunes the filter: with
-/// the firmware's "Filter Calib" patch (`0x2D80`, cutoff and poles at `0x80`) and note 72 held,
-/// the self-oscillating filter whistles one octave above VCO 1.
-const FILTER_BASE_HZ: f64 = 7.7834;
 /// Range of the cutoff CV (octaves).
 const CUTOFF_OCT: f64 = 10.0;
 /// Filter sweep (octaves) of Envelope 1 at full amount. Nothing in the firmware states it; the
@@ -309,10 +267,6 @@ const CUTOFF_OCT: f64 = 10.0;
 /// amount is linear: of five curves between powers 0.7 and 2 it fits recordings of five factory
 /// presets best, though by a small margin.
 const FILTER_ENV_OCT: f64 = 10.0;
-/// Resonance loop gain at full CV. Factory presets whose only sound source is the whistling filter
-/// ("Voltage 01/02", with pole 1 far above the others) need about 7; four equal poles need 4. The
-/// cubic taper keeps the onset near the top of the range, as the manual describes.
-const RESO_LOOP_GAIN: f64 = 7.5;
 /// VCO pitch sweep (octaves) of a full-scale routing source at full amount. The firmware's
 /// envelope tuning needs more than 2.6 (`0x06ED`: from C4 to a period below `0x0A00`).
 const VCO_FM_OCT: f64 = 3.0;
@@ -442,384 +396,6 @@ impl AnalogEnvelope {
     }
 }
 
-/// 4-Pole Morphable X-Pole Discrete Analog OTA-C VCF running natively at 2× host rate
-/// (`88.2 kHz` @ 44.1 kHz, `96 kHz` @ 48 kHz).
-///
-/// Circuit topology:
-/// - ADAA1 input summing-stage soft drive (`V_in = 2.4`) + `-105 dB` thermal noise seed so
-///   self-oscillation ignites organically even with all oscillators muted.
-/// - 4 independent nonlinear bipolar differential-pair OTA-C integrator cells:
-///   `v_p = s_p + g_p * (tanh(u_p - v_p + eps_p) - tanh(eps_p))`, each with individual cutoff
-///   offset (`POLE1..POLE4`), individual LP/HP switch (`0x43<0:3>`), per-voice deterministic
-///   component tolerance (`±0.6%` cutoff spread), and subtle BJT emitter mismatch `eps_p`
-///   producing warm analog 2nd + 3rd harmonics without any DC offset.
-/// - Simultaneous Zero-Delay Feedback (ZDF) full-system O(4) Newton-Raphson solver closing
-///   all 4 nonlinear OTA cells AND the saturating OTA resonance feedback VCA (`V_fb = 1.35`)
-///   in exact trapezoidal time with zero feedback delay (typically 1–2 iterations per 2× step).
-/// - 2-pole mode (`0x43<4>`) only moves the output tap behind pole 2; the resonance runs round
-///   all four poles in both modes (manual, 3-6).
-/// - Resonance feedback polarity & passband gain compensation for all 16 LP/HP combinations.
-#[derive(Debug, Clone)]
-struct XPoleFilter {
-    /// TPT trapezoidal integrator states for poles 0..3.
-    s: [f64; 4],
-    /// Warm-start node voltages for simultaneous ZDF Newton-Raphson (`u` + `v[0..4]`).
-    u_warm: f64,
-    v_warm: [f64; 4],
-    /// ADAA1 input drive saturator (suppresses aliasing when hot oscillator mixes hit the VCF).
-    in_adaa: TanhAdaa,
-    /// Per-voice deterministic analog pole cutoff spread (`~0.994..1.006`).
-    pole_tol: [f64; 4],
-    /// Per-stage BJT differential pair emitter-area mismatch (`|eps| <= 0.04`) & DC cancel `tanh(eps)`.
-    eps: [f64; 4],
-    tanh_eps: [f64; 4],
-    /// Cached prewarped `g = tan(pi * fc / (2 * fs))` per pole for last `base_oct` / pole offsets.
-    cached_g: [f64; 4],
-    /// Cached resonance feedback parameters `(fb_sign, k, comp)` updated only when `g/reso/l43` change.
-    last_reso: f64,
-    last_l43_mode: u8,
-    cached_r_curve: f64,
-    cached_fb_sign: f64,
-    cached_k: f64,
-    cached_comp: f64,
-    /// Last `base_oct` used to compute `cached_g` (`f64::NAN` = dirty).
-    last_base_oct: f64,
-    /// Last pole offsets used to compute `cached_g`.
-    last_pole_f: [f64; 4],
-}
-
-impl XPoleFilter {
-    /// OTA resonance feedback saturation compliance scale (`V_fb` in cell units):
-    /// limits feedback VCA softly before the main filter cells slew heavily, preserving
-    /// clean pure-sine self-oscillation pitch tracking while still saturating organically.
-    const FB_SCALE: f64 = 0.35;
-    const INV_FB_SCALE: f64 = 1.0 / Self::FB_SCALE;
-    /// Input range of the filter cells. The factory presets play melodies on the whistling filter,
-    /// so its own level must not drive the cells far enough to pull the pitch down.
-    const CELL_HEADROOM: f64 = 2.0;
-    /// ADAA1 input summing-stage headroom (`V_in` in cell units).
-    const IN_DRIVE_SCALE: f64 = 2.4;
-    const INV_IN_DRIVE_SCALE: f64 = 1.0 / Self::IN_DRIVE_SCALE;
-    /// OTA output buffer compliance ceiling (`V_out` in cell units).
-    const OUT_RAIL: f64 = 2.1;
-    const INV_OUT_RAIL: f64 = 1.0 / Self::OUT_RAIL;
-
-    fn new_seeded(seed: u64) -> Self {
-        let mut st = seed ^ 0x5850_4F4C_4556_4346;
-        let mut next_u = || -> f64 {
-            st ^= st << 13;
-            st ^= st >> 7;
-            st ^= st << 17;
-            // Uniform in [-1.0, +1.0]
-            ((st >> 11) as f64) * (2.0 / ((1u64 << 53) as f64)) - 1.0
-        };
-        let mut pole_tol = [1.0; 4];
-        let mut eps = [0.0; 4];
-        let mut tanh_eps = [0.0; 4];
-        for p in 0..4 {
-            pole_tol[p] = 1.0 + 0.0055 * next_u();
-            // Alternating-bias discrete BJT mismatch (0.015..0.038) for warm even-order color
-            let sign = if (p & 1) == 0 { 1.0 } else { -1.0 };
-            let e = sign * (0.022 + 0.014 * next_u());
-            eps[p] = e;
-            tanh_eps[p] = fast_tanh_hi(e);
-        }
-        Self {
-            s: [0.0; 4],
-            u_warm: 0.0,
-            v_warm: [0.0; 4],
-            in_adaa: TanhAdaa::default(),
-            pole_tol,
-            eps,
-            tanh_eps,
-            cached_g: [0.1; 4],
-            last_reso: -1.0,
-            last_l43_mode: 0xFF,
-            cached_r_curve: 0.0,
-            cached_fb_sign: -1.0,
-            cached_k: 0.0,
-            cached_comp: 1.0,
-            last_base_oct: f64::NAN,
-            last_pole_f: [0.0; 4],
-        }
-    }
-
-    #[inline(always)]
-    fn invalidate_poles(&mut self) {
-        self.last_base_oct = f64::NAN;
-    }
-
-    /// Refreshes per-pole `g = tan(pi * fc / (2 * fs))` and resonance loop parameters once per
-    /// host sample (skipped whenever cutoff, resonance, and LP/HP switches are unchanged).
-    #[inline(always)]
-    fn prepare_host_step(
-        &mut self,
-        base_oct: f64,
-        pole_f: [f64; 4],
-        l43: u8,
-        reso: f64,
-        pi_inv_fs_2x: f64,
-        max_fc: f64,
-    ) {
-        let mut dirty = false;
-        // The pole offsets are smoothed per sample, so compare the smoothed values themselves.
-        if base_oct.to_bits() != self.last_base_oct.to_bits()
-            || pole_f.map(f64::to_bits) != self.last_pole_f.map(f64::to_bits)
-        {
-            self.last_base_oct = base_oct;
-            self.last_pole_f = pole_f;
-            dirty = true;
-            let first_fc = (FILTER_BASE_HZ * fast_exp2((base_oct + pole_f[0] * 4.5).clamp(0.0, 11.35)))
-                .clamp(14.0, max_fc);
-            self.cached_g[0] = fast_tan((first_fc * self.pole_tol[0]).min(max_fc) * pi_inv_fs_2x);
-            for p in 1..4 {
-                let fc_base = if pole_f[p].to_bits() == pole_f[0].to_bits() {
-                    first_fc
-                } else {
-                    (FILTER_BASE_HZ * fast_exp2((base_oct + pole_f[p] * 4.5).clamp(0.0, 11.35)))
-                        .clamp(14.0, max_fc)
-                };
-                self.cached_g[p] = fast_tan((fc_base * self.pole_tol[p]).min(max_fc) * pi_inv_fs_2x);
-            }
-        }
-
-        if reso.to_bits() != self.last_reso.to_bits() {
-            self.last_reso = reso;
-            dirty = true;
-            // Four equal poles start to whistle at about 0.81.
-            self.cached_r_curve = RESO_LOOP_GAIN * reso * reso * reso;
-        }
-
-        let l43_mode = l43 & 0x0F;
-        if dirty || l43_mode != self.last_l43_mode {
-            self.last_l43_mode = l43_mode;
-            let g = self.cached_g;
-            let lp0 = (l43_mode & 0x01) != 0;
-            let lp1 = (l43_mode & 0x02) != 0;
-            let lp2 = (l43_mode & 0x04) != 0;
-            let lp3 = (l43_mode & 0x08) != 0;
-            let r = self.cached_r_curve;
-
-            let n_hp = u8::from(!lp0) + u8::from(!lp1) + u8::from(!lp2) + u8::from(!lp3);
-            let (fb_sign, k, comp) = match n_hp {
-                0 | 4 => {
-                    let k4 = r;
-                    (-1.0, k4, 1.0 + 0.36 * k4)
-                }
-                _ => {
-                    let b0 = if lp0 { g[0] / (1.0 + g[0]) } else { 1.0 / (1.0 + g[0]) };
-                    let b1 = if lp1 { g[1] / (1.0 + g[1]) } else { 1.0 / (1.0 + g[1]) };
-                    let b2 = if lp2 { g[2] / (1.0 + g[2]) } else { 1.0 / (1.0 + g[2]) };
-                    let b3 = if lp3 { g[3] / (1.0 + g[3]) } else { 1.0 / (1.0 + g[3]) };
-                    let q_lin = (b0 * b1 * b2 * b3).max(1e-6);
-                    let k_raw = r;
-                    (1.0, k_raw.min(0.88 / q_lin), 1.0)
-                }
-            };
-            self.cached_fb_sign = fb_sign;
-            self.cached_k = k;
-            self.cached_comp = comp;
-        }
-    }
-
-    /// Advances one 2× oversampled sub-step (`fs_os = 2 * fs`) through the full 4-stage
-    /// nonlinear ZDF OTA-C X-Pole network with simultaneous Newton-Raphson convergence.
-    #[inline(always)]
-    fn step_2x(&mut self, input: f64, l43: u8, thermal_noise: f64) -> f64 {
-        let g = self.cached_g;
-        let lp0 = (l43 & 0x01) != 0;
-        let lp1 = (l43 & 0x02) != 0;
-        let lp2 = (l43 & 0x04) != 0;
-        let lp3 = (l43 & 0x08) != 0;
-        let two_pole = (l43 & 0x10) != 0;
-        let fb_sign = self.cached_fb_sign;
-        let k = self.cached_k;
-        let comp = self.cached_comp;
-
-        // ADAA1 analog input drive stage + microscopic thermal noise seed (-105 dB).
-        let x_in = Self::IN_DRIVE_SCALE
-            * self.in_adaa.step(input * Self::INV_IN_DRIVE_SCALE)
-            + 5.0e-6 * thermal_noise;
-        let x_eff = x_in * comp;
-
-        let s = self.s;
-        let eps = self.eps;
-        let teps = self.tanh_eps;
-        let h = Self::CELL_HEADROOM;
-        let ih = 1.0 / h;
-        let mut u = self.u_warm;
-        let mut v = self.v_warm;
-
-        // Simultaneous full-system ZDF Newton-Raphson across all 4 nonlinear OTA cells +
-        // saturating resonance OTA. Warm-started from previous 2× sub-step -> converges in 1–2 iters.
-        let mut out = 0.0;
-        for _iter in 0..4 {
-            let d0 = u - v[0];
-            let y0_cur = if lp0 { v[0] } else { d0 };
-            let d1 = y0_cur - v[1];
-            let y1_cur = if lp1 { v[1] } else { d1 };
-            let d2 = y1_cur - v[2];
-            let y2_cur = if lp2 { v[2] } else { d2 };
-            let d3 = y2_cur - v[3];
-            let y3_cur = if lp3 { v[3] } else { d3 };
-
-            // Evaluate all 4 OTA differential pairs in one branchless 4-lane pass!
-            let t = fast_tanh_4([
-                d0.mul_add(ih, eps[0]),
-                d1.mul_add(ih, eps[1]),
-                d2.mul_add(ih, eps[2]),
-                d3.mul_add(ih, eps[3]),
-            ]);
-            let sig = [
-                t[0].mul_add(-t[0], 1.0),
-                t[1].mul_add(-t[1], 1.0),
-                t[2].mul_add(-t[2], 1.0),
-                t[3].mul_add(-t[3], 1.0),
-            ];
-            let c = [
-                sig[0].mul_add(-d0, h * (t[0] - teps[0])),
-                sig[1].mul_add(-d1, h * (t[1] - teps[1])),
-                sig[2].mul_add(-d2, h * (t[2] - teps[2])),
-                sig[3].mul_add(-d3, h * (t[3] - teps[3])),
-            ];
-            let gs = [g[0] * sig[0], g[1] * sig[1], g[2] * sig[2], g[3] * sig[3]];
-            let inv = [
-                1.0 / (1.0 + gs[0]),
-                1.0 / (1.0 + gs[1]),
-                1.0 / (1.0 + gs[2]),
-                1.0 / (1.0 + gs[3]),
-            ];
-            let al = [
-                g[0].mul_add(c[0], s[0]) * inv[0],
-                g[1].mul_add(c[1], s[1]) * inv[1],
-                g[2].mul_add(c[2], s[2]) * inv[2],
-                g[3].mul_add(c[3], s[3]) * inv[3],
-            ];
-            let be = [
-                gs[0] * inv[0],
-                gs[1] * inv[1],
-                gs[2] * inv[2],
-                gs[3] * inv[3],
-            ];
-
-            let (a0, b0) = if lp0 { (al[0], be[0]) } else { (-al[0], 1.0 - be[0]) };
-            let (a1, b1) = if lp1 { (al[1], be[1]) } else { (-al[1], 1.0 - be[1]) };
-            let (a2, b2) = if lp2 { (al[2], be[2]) } else { (-al[2], 1.0 - be[2]) };
-            let (a3, b3) = if lp3 { (al[3], be[3]) } else { (-al[3], 1.0 - be[3]) };
-
-            let p3 = b3.mul_add(b2.mul_add(b1.mul_add(a0, a1), a2), a3);
-            let q3 = b0 * b1 * b2 * b3;
-
-            // Close nonlinear OTA resonance feedback loop simultaneously
-            let t_fb = fast_tanh_hi(y3_cur * Self::INV_FB_SCALE);
-            let s_fb = t_fb.mul_add(-t_fb, 1.0);
-            let c_fb = Self::FB_SCALE.mul_add(t_fb, -s_fb * y3_cur);
-
-            let den = (1.0 - fb_sign * k * s_fb * q3).max(0.05);
-            let num = x_eff + fb_sign * k * s_fb.mul_add(p3, c_fb);
-            let u_new = (num / den).clamp(-12.0, 12.0);
-
-            let nv0 = be[0].mul_add(u_new, al[0]);
-            let ny0 = if lp0 { nv0 } else { u_new - nv0 };
-            let nv1 = be[1].mul_add(ny0, al[1]);
-            let ny1 = if lp1 { nv1 } else { ny0 - nv1 };
-            let nv2 = be[2].mul_add(ny1, al[2]);
-            let ny2 = if lp2 { nv2 } else { ny1 - nv2 };
-            let nv3 = be[3].mul_add(ny2, al[3]);
-            let ny3 = if lp3 { nv3 } else { ny2 - nv3 };
-
-            let err = (u_new - u)
-                .abs()
-                .max((nv0 - v[0]).abs())
-                .max((nv1 - v[1]).abs())
-                .max((nv2 - v[2]).abs())
-                .max((nv3 - v[3]).abs());
-            u = u_new;
-            v[0] = nv0;
-            v[1] = nv1;
-            v[2] = nv2;
-            v[3] = nv3;
-            out = if two_pole { ny1 } else { ny3 };
-            if err < 1e-5 {
-                break;
-            }
-        }
-
-        // Exact trapezoidal state update (`s_next = 2 * v - s`), scrubbing non-finite values.
-        self.u_warm = if u.is_finite() { u } else { 0.0 };
-        for p in 0..4 {
-            let vp = if v[p].is_finite() { v[p] } else { 0.0 };
-            self.v_warm[p] = vp;
-            self.s[p] = (2.0 * vp - s[p]).clamp(-12.0, 12.0);
-        }
-        Self::OUT_RAIL * fast_tanh_hi(out * Self::INV_OUT_RAIL)
-    }
-}
-
-/// Discrete Analog Bipolar OTA VCA running natively at 2× host rate (`88.2 / 96 kHz`).
-///
-/// Models two physical saturation mechanisms of a discrete analog VCA (LM13700 / CA3080):
-/// 1. **Differential BJT input pair** (`V_in = 1.45`) with per-voice emitter-area mismatch
-///    `eps_vca` (warm 2nd + 3rd harmonics when driven by hot resonant VCF output) using ADAA1.
-/// 2. **Current-controlled gain stage + soft output-rail compliance** (`V_out = 1.45`) using
-///    ADAA1 with 2× linear gain interpolation so fast percussive VCA snaps are punchy and
-///    alias-free.
-#[derive(Debug, Clone)]
-struct AnalogVca {
-    in_adaa: TanhAdaa,
-    out_adaa: TanhAdaa,
-    eps: f64,
-    tanh_eps: f64,
-    prev_gain: f64,
-}
-
-impl AnalogVca {
-    const IN_SCALE: f64 = 1.45;
-    const INV_IN_SCALE: f64 = 1.0 / Self::IN_SCALE;
-    const OUT_SCALE: f64 = 1.45;
-    const INV_OUT_SCALE: f64 = 1.0 / Self::OUT_SCALE;
-
-    fn new_seeded(seed: u64) -> Self {
-        let mut st = seed ^ 0x5643_4153_4154_3031;
-        st ^= st << 13;
-        st ^= st >> 7;
-        st ^= st << 17;
-        let u = ((st >> 11) as f64) * (2.0 / ((1u64 << 53) as f64)) - 1.0;
-        // Subtle per-voice BJT VCA emitter mismatch (±0.025..0.042)
-        let eps = if u >= 0.0 {
-            0.025 + 0.017 * u
-        } else {
-            -0.025 + 0.017 * u
-        };
-        Self {
-            in_adaa: TanhAdaa::default(),
-            out_adaa: TanhAdaa::default(),
-            eps,
-            tanh_eps: fast_tanh_hi(eps),
-            prev_gain: 0.0,
-        }
-    }
-
-    #[inline(always)]
-    fn step_2x(&mut self, vcf_sample: f64, gain: f64) -> f64 {
-        // 1. VCA differential input pair saturation (ADAA1, zero DC offset)
-        let in_sat = Self::IN_SCALE
-            * (self.in_adaa.step(vcf_sample * Self::INV_IN_SCALE + self.eps) - self.tanh_eps);
-        // 2. Linear current multiplication + analog output-stage compliance saturation (ADAA1)
-        let driven = in_sat * gain;
-        Self::OUT_SCALE * self.out_adaa.step(driven * Self::INV_OUT_SCALE)
-    }
-
-    #[inline(always)]
-    fn process_pair(&mut self, vcf0: f64, vcf1: f64, gain: f64) -> (f64, f64) {
-        let g_mid = 0.5 * (self.prev_gain + gain);
-        self.prev_gain = gain;
-        let y0 = self.step_2x(vcf0, g_mid);
-        let y1 = self.step_2x(vcf1, gain);
-        (y0, y1)
-    }
-}
-
 /// Decoded Analog Routing Element configuration (4 per voice).
 #[derive(Debug, Clone, Copy, Default)]
 struct RoutingSlot {
@@ -850,8 +426,9 @@ pub struct AnalogVoice {
     cv_smooth_a: f64,
     /// True while voice is silent so first sample on wake snaps smoothed CVs instantly.
     was_idle: bool,
-    /// Previous routing `VCF IN` sample for smooth 2× interpolation into the 2× filter.
-    prev_mod_in: f64,
+    /// The sampled part of the filter's input (RCOs, routing `VCF IN`) and its noise at the end of
+    /// the last host sample; lines join it to the next one. `None` when waking.
+    prev_input: Option<(f64, f64)>,
     /// Cached VCO 1 & VCO 2 base frequencies (Hz), updated when pitch/range CVs change.
     vco1_base_hz: f64,
     vco2_base_hz: f64,
@@ -859,10 +436,8 @@ pub struct AnalogVoice {
     tuning_scale: f64,
     /// Cached keytrack octave offset derived from `VC1PI`.
     key_oct: f64,
-    /// Cached sample-rate constants (`dt`, `pi_inv_fs_2x`, `max_fc`).
+    /// Duration of a host sample.
     dt: f64,
-    pi_inv_fs_2x: f64,
-    max_fc: f64,
     /// Pending DAC word written to `0x8040 + v*8 + 0` prior to `0x43<5>` S&H strobe.
     pub pending_dac_word: u16,
     /// 10-byte digital control latches (`0x42..=0x4B` for this voice, written to `+1..=+5`).
@@ -884,21 +459,16 @@ pub struct AnalogVoice {
     pub vco1: SpmpVco,
     /// Discrete analog VCO 2.
     pub vco2: SpmpVco,
-    /// CB-SPMP kernel shared by both VCOs (their moments are mixed before it).
-    vco_kernel: SpmpKernel,
     /// Analog RC Envelope 1 (Filter / Routing).
     env1: AnalogEnvelope,
     /// Analog RC Envelope 2 (VCA / Routing).
     env2: AnalogEnvelope,
-    /// 4-Pole Morphable X-Pole Discrete Analog OTA-C VCF (2× oversampled ZDF Newton).
-    filter: XPoleFilter,
-    /// Discrete Analog Bipolar OTA VCA (2× oversampled ADAA1 saturation).
-    vca: AnalogVca,
+    /// X-Pole VCF and VCA in continuous time.
+    vcf: Vcf,
+    /// The filter's input over the two ticks of a host sample.
+    vcf_in: [Excitation; 2],
     /// Single voice-level 2× -> 1× elliptic polyphase half-band decimator (`-92.5 dB`).
     decim: PolyphaseHalfBandDecimator,
-    /// Previous RCO 1/2 samples for smooth 2× midpoint interpolation into the 2× VCF.
-    prev_rco1: f64,
-    prev_rco2: f64,
     /// Deterministic white noise generator (also provides `-105 dB` VCF thermal noise seed).
     noise_rng: u64,
     pink: PinkFilter,
@@ -935,14 +505,12 @@ impl AnalogVoice {
             pan_r_s: std::f64::consts::FRAC_1_SQRT_2,
             cv_smooth_a: fast_one_minus_exp_neg(1.0 / (sr * 0.0015)),
             was_idle: true,
-            prev_mod_in: 0.0,
+            prev_input: None,
             vco1_base_hz: 8.0,
             vco2_base_hz: 8.0,
             tuning_scale: 1.0,
             key_oct: 0.0,
             dt: 1.0 / sr,
-            pi_inv_fs_2x: std::f64::consts::PI / (2.0 * sr),
-            max_fc: sr * 0.425,
             pending_dac_word: 0,
             latch,
             gates_rose: 0,
@@ -953,14 +521,11 @@ impl AnalogVoice {
             pan_cv: 128,
             vco1: SpmpVco::new(sr),
             vco2: SpmpVco::new(sr),
-            vco_kernel: SpmpKernel::default(),
             env1: AnalogEnvelope::default(),
             env2: AnalogEnvelope::default(),
-            filter: XPoleFilter::new_seeded(base_seed ^ 3),
-            vca: AnalogVca::new_seeded(base_seed ^ 4),
+            vcf: Vcf::new_seeded(base_seed ^ 3, base_seed ^ 4, sr),
+            vcf_in: [Excitation::default(), Excitation::default()],
             decim: PolyphaseHalfBandDecimator::default(),
-            prev_rco1: 0.0,
-            prev_rco2: 0.0,
             noise_rng: base_seed ^ 0x9E37_79B9_7F4A_7C15,
             pink: PinkFilter::new(2.0 * sr),
             last_env1: 0.0,
@@ -978,8 +543,6 @@ impl AnalogVoice {
     pub fn set_host_sample_rate(&mut self, host_sample_rate_hz: f64) {
         let sr = host_sample_rate_hz.max(8_000.0);
         self.dt = 1.0 / sr;
-        self.pi_inv_fs_2x = std::f64::consts::PI / (2.0 * sr);
-        self.max_fc = sr * 0.425;
         self.cv_smooth_a = fast_one_minus_exp_neg(self.dt / 0.0015);
         self.pink = PinkFilter::new(2.0 * sr);
         self.vco1.set_host_sample_rate(sr);
@@ -998,7 +561,7 @@ impl AnalogVoice {
             self.cv[cv::E2REL],
             self.dt,
         );
-        self.filter.invalidate_poles();
+        self.vcf.set_host_sample_rate(sr);
     }
 
     /// Handles a 16-bit write from PIC17C44 to `0x8040 + v*8 + reg` (`reg ∈ 0..=5`).
@@ -1352,8 +915,8 @@ impl AnalogVoice {
             let (pl, pr) = pan_lut()[usize::from(self.pan_cv)];
             self.pan_l_s = pl;
             self.pan_r_s = pr;
-            self.prev_mod_in = 0.0;
-            self.vco_kernel.reset();
+            self.prev_input = None;
+            self.vcf.wake();
             // The VCOs kept oscillating while the voice was not rendered, so the note meets
             // them at an arbitrary point of their cycle.
             let (p1, p2) = (self.next_noise(), self.next_noise());
@@ -1436,65 +999,41 @@ impl AnalogVoice {
         if std::mem::take(&mut self.vco1_restart) {
             self.vco1.set_phase(SpmpVco::ZERO_CROSSING);
         }
-        let mut vco_mix = SILENT_PAIR;
+        // 4. Voice Mixer on the filter's continuous input (calibrated OTA cell headroom: 1 osc ≈
+        //    ±0.32 clean, 2 oscs ≈ ±0.64 warm, 4 oscs ≈ ±1.20 juicy analog saturation).
+        for x in &mut self.vcf_in {
+            x.clear();
+        }
         self.vco1
-            .step_host(f1, pw1, vco1_saw, vco1_pulse, None, vc1_lv * 0.31, &mut vco_mix);
+            .step_host(f1, pw1, vco1_saw, vco1_pulse, None, vc1_lv * 0.31, &mut self.vcf_in);
         let leader = vco2_hard_sync.then_some(&self.vco1.sync_out);
         self.vco2
-            .step_host(f2, pw2, vco2_saw, vco2_pulse, leader, vc2_lv * 0.31, &mut vco_mix);
-        let (vco_a, vco_b) = self.vco_kernel.push_pair(&vco_mix);
+            .step_host(f2, pw2, vco2_saw, vco2_pulse, leader, vc2_lv * 0.31, &mut self.vcf_in);
 
-        // 4. Native 2× Analog Voice Mixer (calibrated OTA cell headroom: 1 osc ≈ ±0.32 clean,
-        //    2 oscs ≈ ±0.64 warm, 4 oscs ≈ ±1.20 juicy analog saturation).
-        let rco1_mid = 0.5 * (self.prev_rco1 + rco1);
-        let rco2_mid = 0.5 * (self.prev_rco2 + rco2);
-        self.prev_rco1 = rco1;
-        self.prev_rco2 = rco2;
-
-        let g_rco1 = rc1_lv * 0.28;
-        let g_rco2 = rc2_lv * 0.28;
         let g_noi = noi_lv * 0.25;
         let (mix_n0, mix_n1) = if mix_pink { (p0, p1) } else { (n0, n1) };
-        let mod_in_cur = dest_mod[6] * ROUTING_VCF_IN;
-        let mod_in_mid = 0.5 * (self.prev_mod_in + mod_in_cur);
-        self.prev_mod_in = mod_in_cur;
+        let (hiss0, hiss1) = (mix_n0 * g_noi, mix_n1 * g_noi);
+        let sampled = rco1 * rc1_lv * 0.28 + rco2 * rc2_lv * 0.28 + dest_mod[6] * ROUTING_VCF_IN;
+        let (from, hiss) = self.prev_input.replace((sampled, hiss1)).unwrap_or((sampled, hiss0));
+        let middle = 0.5 * (from + sampled);
+        self.vcf_in[0].add_line(from + hiss, middle + hiss0);
+        self.vcf_in[1].add_line(middle + hiss0, sampled + hiss1);
 
-        let mix0 = vco_a
-            + rco1_mid * g_rco1
-            + rco2_mid * g_rco2
-            + mix_n0 * g_noi
-            + mod_in_mid;
-        let mix1 = vco_b
-            + rco1 * g_rco1
-            + rco2 * g_rco2
-            + mix_n1 * g_noi
-            + mod_in_cur;
+        // 5. X-Pole VCF.
+        self.vcf.set_cv(Cv {
+            cutoff_oct: cut_cv * CUTOFF_OCT
+                + env1 * fe_amt * FILTER_ENV_OCT
+                + self.key_oct * ky_trc
+                + dest_mod[4] * CUTOFF_OCT,
+            poles: [p0_f, p1_f, p2_f, p3_f],
+            resonance: (res_cv + dest_mod[5] * ROUTING_RESO).clamp(0.0, 1.0),
+            switches: self.latch[1] & 0x1F,
+        });
 
-        // 5. Native 2× 4-Pole Morphable X-Pole Discrete OTA-C VCF (simultaneous ZDF Newton).
-        let base_oct = cut_cv * CUTOFF_OCT
-            + env1 * fe_amt * FILTER_ENV_OCT
-            + self.key_oct * ky_trc
-            + dest_mod[4] * CUTOFF_OCT;
-        let pole_f = [p0_f, p1_f, p2_f, p3_f];
-        let reso = (res_cv + dest_mod[5] * ROUTING_RESO).clamp(0.0, 1.0);
-
-        let l43 = self.latch[1];
-        self.filter.prepare_host_step(
-            base_oct,
-            pole_f,
-            l43,
-            reso,
-            self.pi_inv_fs_2x,
-            self.max_fc,
-        );
-        let vcf0 = self.filter.step_2x(mix0, l43, n0);
-        let vcf1 = self.filter.step_2x(mix1, l43, n1);
-
-        // 6. Native 2× Discrete Analog Bipolar OTA VCA (ADAA1 input & output saturation).
-        // Routed signals add to the fixed Envelope 2 path, as at every other destination.
+        // 6. VCA. Routed signals add to the fixed Envelope 2 path, as at every other destination.
         // The gain follows the square of Envelope 2, fitted to a recording of "Snarussel".
         let vca_gain = (env2 * env2 * ve_amt + dest_mod[7] * ROUTING_VCA).clamp(0.0, 1.5);
-        let (amped0, amped1) = self.vca.process_pair(vcf0, vcf1, vca_gain);
+        let [amped0, amped1] = self.vcf.process(&mut self.vcf_in, [n0, n1], vca_gain);
 
         // 7. Single Voice-Level Polyphase Half-Band Decimator (`2× -> 1×`, `-92.5 dB`) & Smooth Pan.
         let voice_sig = self.decim.decimate(amped0, amped1);
@@ -1684,19 +1223,6 @@ mod tests {
         }
     }
 
-    fn dft_mag(samples: &[f64], freq_hz: f64, sr: f64) -> f64 {
-        let n = samples.len() as f64;
-        let w = std::f64::consts::TAU * freq_hz / sr;
-        let mut re = 0.0;
-        let mut im = 0.0;
-        for (i, &x) in samples.iter().enumerate() {
-            let ph = w * (i as f64);
-            re += x * ph.cos();
-            im -= x * ph.sin();
-        }
-        2.0 * (re * re + im * im).sqrt() / n
-    }
-
     #[test]
     fn polyphase_halfband_decimator_flat_passband_and_90db_stopband() {
         let mut pass_decim = PolyphaseHalfBandDecimator::default();
@@ -1730,160 +1256,6 @@ mod tests {
         }
         let sb_db = 20.0 * sb_peak.max(1e-12).log10();
         assert!(sb_db < -90.0, "stopband attenuation too weak: {sb_db:.2} dB");
-    }
-
-    /// Manual, 3-6: the 2-pole switch only moves the output tap; the resonance still runs round
-    /// all four poles, so the filter whistles at the same pitch in both modes.
-    #[test]
-    fn two_pole_mode_keeps_the_four_pole_resonance() {
-        let sr = 44_100.0;
-        let pi_inv_2x = std::f64::consts::PI / (2.0 * sr);
-        let whistle_hz = |mode: u8| {
-            let mut flt = XPoleFilter::new_seeded(42);
-            flt.prepare_host_step(6.0, [0.0, 0.0, 0.15, 0.15], mode, 1.0, pi_inv_2x, sr * 0.425);
-            let y: Vec<f64> = (0..176_400).map(|i| flt.step_2x(f64::from(u8::from(i == 0)), mode, 0.0)).collect();
-            let tail = &y[88_200..];
-            let rms = (tail.iter().map(|v| v * v).sum::<f64>() / tail.len() as f64).sqrt();
-            assert!(rms > 0.05, "mode {mode:#04x} does not whistle: {rms:.4}");
-            tail.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count()
-        };
-        let (four, two) = (whistle_hz(0x0F), whistle_hz(0x1F));
-        assert!(four.abs_diff(two) <= 1, "4-pole {four} Hz, 2-pole {two} Hz");
-    }
-
-    #[test]
-    fn xpole_zdf_self_oscillates_cleanly_in_4pole_lp_hp_bp_and_2pole_modes() {
-        let sr = 44_100.0;
-        let pi_inv_2x = std::f64::consts::PI / (2.0 * sr);
-        let max_fc = sr * 0.425;
-        // Just above the onset: a louder whistle drives the cells and goes flat, which the
-        // filter calibration at full resonance trims out.
-        let base_oct = 6.0;
-        let expected_hz = FILTER_BASE_HZ * 2.0_f64.powf(base_oct);
-
-        // Modes: 4-pole LP (0x0F), 4-pole HP (0x00), 4-pole BP (0x03 = LP LP HP HP),
-        // 3-LP+1-HP (0x07), 2-pole tap on LP LP HP HP (0x13), HP (0x10) and LP HP HP HP (0x11).
-        for (l43, label, check_pitch) in [
-            (0x0Fu8, "4P-LP", true),
-            (0x00u8, "4P-HP", true),
-            (0x03u8, "4P-BP", true),
-            (0x07u8, "4P-3L1H", false),
-            (0x13u8, "2P-LP", true),
-            (0x10u8, "2P-HP", true),
-            (0x11u8, "2P-1L3H", false),
-        ] {
-            let mut flt = XPoleFilter::new_seeded(42);
-            flt.prepare_host_step(base_oct, [0.0; 4], l43, 0.86, pi_inv_2x, max_fc);
-            let mut rng = 0x1234_5678_9ABC_DEF0u64;
-            let mut next_n = || {
-                rng ^= rng << 13;
-                rng ^= rng >> 7;
-                rng ^= rng << 17;
-                ((rng >> 11) as f64) * (2.0 / ((1u64 << 53) as f64)) - 1.0
-            };
-
-            let mut decim = PolyphaseHalfBandDecimator::default();
-            let mut buf = Vec::with_capacity(4096);
-            for i in 0..20_000 {
-                let y0 = flt.step_2x(0.0, l43, next_n());
-                let y1 = flt.step_2x(0.0, l43, next_n());
-                let y = decim.decimate(y0, y1);
-                assert!(y.is_finite(), "{label} produced non-finite sample at {i}");
-                if i >= 15_904 {
-                    buf.push(y);
-                }
-            }
-            let rms = (buf.iter().map(|v| v * v).sum::<f64>() / buf.len() as f64).sqrt();
-            let mut zc = 0usize;
-            for w in buf.windows(2) {
-                if w[0] <= 0.0 && w[1] > 0.0 {
-                    zc += 1;
-                }
-            }
-            let meas_hz = (zc as f64) * sr / (buf.len() as f64);
-            println!("[XPOLE-OSC] {label:8} RMS={rms:.4} freq={meas_hz:.1} Hz (expected {expected_hz:.1} Hz)");
-            assert!(
-                rms > 0.14 && rms < 1.6,
-                "{label} self-oscillation RMS out of range: {rms:.4}"
-            );
-            if check_pitch {
-                let ratio = meas_hz / expected_hz;
-                assert!(
-                    (0.80..=1.15).contains(&ratio),
-                    "{label} self-osc pitch drifted: measured={meas_hz:.1} Hz vs expected={expected_hz:.1} Hz"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn xpole_zdf_remains_stable_with_staggered_poles_and_hot_drive() {
-        let sr = 44_100.0;
-        let pi_inv_2x = std::f64::consts::PI / (2.0 * sr);
-        let max_fc = sr * 0.425;
-        let pole_f = [0.0, 0.333, 0.667, 1.0];
-
-        for l43 in [0x0Fu8, 0x03, 0x05, 0x00, 0x13, 0x11, 0x10] {
-            let mut flt = XPoleFilter::new_seeded(99);
-            flt.prepare_host_step(4.5, pole_f, l43, 1.0, pi_inv_2x, max_fc);
-            for i in 0..4_000 {
-                let t = f64::from(i) / (2.0 * sr);
-                let x = 2.0 * (std::f64::consts::TAU * 220.0 * t).sin();
-                let y = flt.step_2x(x, l43, 0.0);
-                assert!(
-                    y.is_finite() && y.abs() <= XPoleFilter::OUT_RAIL + 1e-6,
-                    "staggered mode 0x{l43:02X} unstable at {i}: {y}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn vcf_and_vca_generate_warm_analog_2nd_and_3rd_harmonics_under_drive() {
-        let sr = 44_100.0;
-        let pi_inv_2x = std::f64::consts::PI / (2.0 * sr);
-        let max_fc = sr * 0.425;
-        // Exact bin frequency (10 cycles in 2048 samples -> zero DFT spectral leakage).
-        let f0 = 10.0 * sr / 2048.0;
-
-        let run_chain = |amp: f64| -> (f64, f64, f64) {
-            let mut flt = XPoleFilter::new_seeded(7);
-            let mut vca = AnalogVca::new_seeded(7);
-            let mut decim = PolyphaseHalfBandDecimator::default();
-            // Open filter (fc ~ 8 kHz) so 2nd & 3rd harmonics pass cleanly
-            flt.prepare_host_step(9.0, [0.0; 4], 0x0F, 0.15, pi_inv_2x, max_fc);
-            let mut out = Vec::with_capacity(2048);
-            for n in 0..3072 {
-                let x0 = amp * (std::f64::consts::TAU * f0 * f64::from(2 * n) / (2.0 * sr)).sin();
-                let x1 = amp * (std::f64::consts::TAU * f0 * f64::from(2 * n + 1) / (2.0 * sr)).sin();
-                let vf0 = flt.step_2x(x0, 0x0F, 0.0);
-                let vf1 = flt.step_2x(x1, 0x0F, 0.0);
-                let (vc0, vc1) = vca.process_pair(vf0, vf1, 1.0);
-                let y = decim.decimate(vc0, vc1);
-                if n >= 1024 {
-                    out.push(y);
-                }
-            }
-            (
-                dft_mag(&out, f0, sr),
-                dft_mag(&out, 2.0 * f0, sr),
-                dft_mag(&out, 3.0 * f0, sr),
-            )
-        };
-
-        let (h1_soft, h2_soft, h3_soft) = run_chain(0.25);
-        let (h1_hot, h2_hot, h3_hot) = run_chain(1.50);
-        let thd_soft = (h2_soft.hypot(h3_soft)) / h1_soft.max(1e-9);
-        let thd_hot = (h2_hot.hypot(h3_hot)) / h1_hot.max(1e-9);
-        // Clean at low level, rich analog 2nd + 3rd harmonics when driven hot
-        assert!(thd_soft < 0.025, "soft drive should stay clean, got THD={thd_soft:.4}");
-        assert!(thd_hot > 0.05, "hot drive should saturate warmly, got THD={thd_hot:.4}");
-        assert!(
-            h2_hot / h1_hot > 0.002 && h3_hot / h1_hot > 0.03,
-            "expected both 2nd (BJT mismatch) & 3rd (OTA tanh) harmonics: H2/H1={:.4}, H3/H1={:.4}",
-            h2_hot / h1_hot,
-            h3_hot / h1_hot
-        );
     }
 
     /// Of the 630-odd routings in the factory presets none uses an amount of 1..=27, so the
@@ -1993,28 +1365,5 @@ mod tests {
             let ratio = level(0.0, amount) / level(cutoff, 0.0);
             assert!((ratio - 1.0).abs() < 0.02, "amount {amount}: {ratio:.3}");
         }
-    }
-
-    /// The factory presets play melodies on the self-oscillating filter, and the manual calls it
-    /// a sine: full resonance must neither pull it far off pitch nor distort it.
-    #[test]
-    fn full_resonance_whistle_stays_in_tune_and_close_to_a_sine() {
-        let sr = 44_100.0;
-        let pi_inv_2x = std::f64::consts::PI / (2.0 * sr);
-        let nominal = FILTER_BASE_HZ * 6.6_f64.exp2();
-        let probe = |reso: f64| {
-            let mut flt = XPoleFilter::new_seeded(42);
-            flt.prepare_host_step(6.6, [0.0; 4], 0x0F, reso, pi_inv_2x, sr * 0.425);
-            let y: Vec<f64> = (0..176_400)
-                .map(|i| flt.step_2x(f64::from(u8::from(i == 0)), 0x0F, 0.0))
-                .skip(88_200)
-                .collect();
-            let hz = y.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f64;
-            (12.0 * (hz / nominal).log2(), hz, y)
-        };
-        let (sag, hz, y) = probe(1.0);
-        assert!(sag > -3.5, "whistle sags {sag:.2} semitones at full resonance");
-        let h3 = dft_mag(&y, 3.0 * hz, 2.0 * sr) / dft_mag(&y, hz, 2.0 * sr);
-        assert!(h3 < 0.08, "third harmonic {:.1} dB", 20.0 * h3.log10());
     }
 }

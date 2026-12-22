@@ -23,6 +23,9 @@ zerosize-ui = { git = "https://github.com/zerosize-audio/ui.git", branch = "main
 # CB-SPMP v3 oscillators (exact Legendre moment projection) for Sunbox VCO 1 & VCO 2 per voice.
 cb-spmp = { package = "cb-spmp-handover", git = "https://github.com/zerosize-audio/cb-spmp.git", branch = "main" }
 
+# EXCO: the four-pole filter and the VCA behind it, solved in continuous time.
+exco = { git = "https://github.com/zerosize-audio/exco.git", branch = "main" }
+
 # Plugin framework (patched to vendor/ for zoom-aware egui-baseview, HiDPI resize grip,
 # offline render mode reporting, and warning-free Rust 1.97 builds).
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["assert_process_allocs"] }

@@ -1,28 +1,93 @@
 //! Sunbox VCO 1 & VCO 2 on the CB-SPMP v3 oscillator (`cb-spmp`, referenced through Cargo).
 //!
-//! `cb-spmp` projects the continuous waveform onto 16 Legendre moments per tick and filters
-//! those moments with a 32-tick Kaiser kernel. Both steps are linear, so a voice mixes the
-//! moments of its two VCOs at their mixer levels and runs one [`SpmpKernel`] for the pair.
+//! `cb-spmp` describes the continuous waveform of a tick exactly: a phase polynomial, and the
+//! times at which the phase wraps or is reset. A VCO here draws that waveform on a [`Canvas`] as
+//! a smooth curve plus steps at their exact times.
 //!
-//! The kernel's output is used at the 2x rate, where the VCF and VCA run. The crate's own
-//! halfband decimator is therefore not in the path; the voice decimates after the VCA.
+//! In a voice the canvas is the [`Excitation`] of the filter, which runs on the continuous
+//! waveform itself. Nothing is band-limited before the filter; one projection behind the VCA
+//! does it for the whole voice. The other canvas is the crate's own 16 Legendre moments per
+//! tick, which [`SpmpKernel`] filters, for listening to a VCO alone.
 //!
-//! Wraps and pulse edges are added as steps with closed-form Legendre moments, which costs a
-//! fraction of a general projection. The crate's `project_tick` renders everything else
-//! (hard sync, a pulse width moving faster than the phase) and is the reference in the tests.
+//! The crate's `project_tick` is the reference for every tick in the tests.
 
 use std::sync::OnceLock;
 
 use cb_spmp::TzSyncMode;
-use cb_spmp::exact::{
-    MOMENTS, Moments, PhasePoly, RING_TICKS, Shape, V3Filter, project_tick, sync_events,
-};
+use cb_spmp::exact::{MOMENTS, Moments, PhasePoly, RING_TICKS, V3Filter, sync_events};
 use cb_spmp::simd::ring_dot;
+use exco::{Edge, Excitation};
 
 /// Level of each waveform when saw and pulse sound together.
 const DUAL_WAVE_GAIN: f64 = 0.68;
 
 static FILTER: OnceLock<V3Filter> = OnceLock::new();
+
+/// One tick (`0 <= u <= 1`) that waveforms are added to.
+pub trait Canvas {
+    /// Adds `c0 + c1 u + c2 u^2`.
+    fn curve(&mut self, c: [f64; 3]);
+    /// Adds a step of `height` at `u`, held to the end of the tick.
+    fn step(&mut self, u: f64, height: f64);
+}
+
+impl Canvas for Excitation {
+    #[inline]
+    fn curve(&mut self, [a, b, c]: [f64; 3]) {
+        self.add_smooth([a, b, c, 0.0]);
+    }
+
+    #[inline]
+    fn step(&mut self, u: f64, height: f64) {
+        self.add_edge(Edge { t: u, jump: height, bend: 0.0 });
+    }
+}
+
+impl Canvas for Moments {
+    #[inline]
+    fn curve(&mut self, [a, b, c]: [f64; 3]) {
+        self[0] += a + 0.5 * b + c / 3.0;
+        self[1] += (b + c) / 6.0;
+        self[2] += c / 30.0;
+    }
+
+    #[inline]
+    fn step(&mut self, u: f64, height: f64) {
+        add_step(self, u, height);
+    }
+}
+
+/// A waveform on its way to the canvas: scaled by its level, and with its mean noted for the
+/// routing sources, which hear it at full level even when the mixer does not.
+struct Tap<'a, C> {
+    canvas: &'a mut C,
+    gain: f64,
+    mean: f64,
+}
+
+impl<'a, C: Canvas> Tap<'a, C> {
+    #[inline]
+    fn new(canvas: &'a mut C, gain: f64) -> Self {
+        Self { canvas, gain, mean: 0.0 }
+    }
+
+    #[inline]
+    fn curve(&mut self, [a, b, c]: [f64; 3]) {
+        self.mean += a + 0.5 * b + c / 3.0;
+        if self.gain != 0.0 {
+            self.canvas.curve([a, b, c].map(|x| x * self.gain));
+        }
+    }
+
+    #[inline]
+    fn step(&mut self, u: f64, height: f64) {
+        self.mean += height * (1.0 - u);
+        // a silent step would only cut the filter's tick in two
+        if self.gain != 0.0 {
+            self.canvas.step(u, height * self.gain);
+        }
+    }
+}
 
 /// Moments of the two 2x ticks in one host sample.
 pub type MomentPair = [Moments; 2];
@@ -122,7 +187,6 @@ impl SpmpVco {
 
         let wrap = PhasePoly::unit([0.75, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         sync_events(&[wrap], 0.0, TzSyncMode::RisingEdgeOnly, &mut vco.sync_events);
-        let _ = project_tick(&[wrap], &Shape::Saw, &vco.sync_events);
         vco.sync_events.clear();
         vco
     }
@@ -141,14 +205,15 @@ impl SpmpVco {
         self.phase = phase;
     }
 
-    /// Advances one host sample (two ticks) and adds this VCO's moments, scaled by `gain`,
+    /// Advances one host sample (two ticks) and adds this VCO's waveforms, scaled by `gain`,
     /// to `mix`.
     ///
     /// Frequency and pulse width ramp linearly from their previous values, so audio-rate FM
     /// and PWM have no steps at the host rate. With `leader` set, the phase resets at the
     /// leader's exact wrap times.
     #[inline]
-    pub fn step_host(
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_host<C: Canvas>(
         &mut self,
         freq_hz: f64,
         pw_norm: f64,
@@ -156,7 +221,7 @@ impl SpmpVco {
         pulse_on: bool,
         leader: Option<&[SyncTick; 2]>,
         gain: f64,
-        mix: &mut MomentPair,
+        mix: &mut [C; 2],
     ) {
         let rate_end = freq_hz.clamp(8.0, 22_000.0) * self.tick_s;
         let duty_end = pw_norm.clamp(0.0, 1.0).mul_add(0.84, 0.08);
@@ -171,7 +236,7 @@ impl SpmpVco {
 
         let mut saw_mean = 0.0;
         self.raw_pulse = 0.0;
-        for (i, moments) in mix.iter_mut().enumerate() {
+        for (i, canvas) in mix.iter_mut().enumerate() {
             saw_mean += self.tick(
                 i,
                 [rates[i], rates[i + 1]],
@@ -179,7 +244,7 @@ impl SpmpVco {
                 leader.map(|ticks| &ticks[i]),
                 saw_gain,
                 pulse_gain,
-                moments,
+                canvas,
             );
         }
         self.raw_out = 0.5 * saw_mean;
@@ -187,7 +252,8 @@ impl SpmpVco {
 
     /// Renders tick `index` of the host sample and returns the saw's mean over it.
     #[inline]
-    fn tick(
+    #[allow(clippy::too_many_arguments)]
+    fn tick<C: Canvas>(
         &mut self,
         index: usize,
         rate: [f64; 2],
@@ -195,54 +261,38 @@ impl SpmpVco {
         leader: Option<&SyncTick>,
         saw_gain: f64,
         pulse_gain: f64,
-        mix: &mut Moments,
+        canvas: &mut C,
     ) -> f64 {
         let start = self.phase;
         let curve = 0.5 * (rate[1] - rate[0]);
         let end = start + rate[0] + curve;
-        let phase = PhasePoly::unit([start, rate[0], curve, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let phase = [start, rate[0], curve];
         let leader = leader.filter(|l| l.wrapped);
 
-        let saw_mean = if end < 2.0 && leader.is_none() {
-            let mut saw = [0.0; MOMENTS];
-            saw[..3].copy_from_slice(&eventless_saw_moments(start, rate[0], curve));
-            let wrap = (end >= 1.0).then(|| rising_root(start - 1.0, rate[0], curve));
-            if let Some(u) = wrap {
-                add_step(&mut saw, u, -2.0);
-            }
-            add_scaled(mix, &saw, saw_gain);
-            if self.sense_pulse {
-                let mut pulse = [0.0; MOMENTS];
-                add_pulse(&mut pulse, &phase, end, duty, wrap, 1.0);
-                self.raw_pulse += 0.5 * pulse[0];
-                add_scaled(mix, &pulse, pulse_gain);
-            } else if pulse_gain != 0.0 {
-                add_pulse(mix, &phase, end, duty, wrap, pulse_gain);
-            }
-            self.phase = if wrap.is_some() { end - 1.0 } else { end };
-            saw[0]
-        } else {
-            self.sync_events.clear();
-            if let Some(l) = leader {
-                sync_events(&[l.phase], 0.0, TzSyncMode::RisingEdgeOnly, &mut self.sync_events);
-            }
-            let (saw, phase_end) = project_tick(&[phase], &Shape::Saw, &self.sync_events);
-            add_scaled(mix, &saw, saw_gain);
-            if self.sense_pulse || pulse_gain != 0.0 {
-                let (pulse, _) = project_tick(&[phase], &pulse_shape(duty), &self.sync_events);
-                self.raw_pulse += 0.5 * pulse[0];
-                add_scaled(mix, &pulse, pulse_gain);
-            }
-            self.phase = if leader.is_some_and(|l| l.at_end) {
-                0.0
+        self.sync_events.clear();
+        if let Some(l) = leader {
+            sync_events(&[l.phase], 0.0, TzSyncMode::RisingEdgeOnly, &mut self.sync_events);
+        }
+        let mut saw = Tap::new(canvas, saw_gain);
+        let phase_end = draw_saw(&mut saw, phase, &self.sync_events);
+        let saw_mean = saw.mean;
+        if self.sense_pulse || pulse_gain != 0.0 {
+            let mut pulse = Tap::new(canvas, pulse_gain);
+            let slew = duty[1] - duty[0];
+            // a duty that moves faster than the phase can also switch the comparator back
+            if self.sync_events.is_empty() && end < 2.0 && slew < rate[0].min(rate[1]) {
+                draw_pulse(&mut pulse, phase, end, duty);
             } else {
-                phase_end - phase_end.floor()
-            };
-            saw[0]
-        };
+                draw_any_pulse(&mut pulse, phase, duty, &self.sync_events);
+            }
+            if self.sense_pulse {
+                self.raw_pulse += 0.5 * pulse.mean;
+            }
+        }
+        self.phase = if leader.is_some_and(|l| l.at_end) { 0.0 } else { phase_end };
 
         self.sync_out[index] = SyncTick {
-            phase,
+            phase: PhasePoly::unit([start, rate[0], curve, 0.0, 0.0, 0.0, 0.0, 0.0]),
             wrapped: end >= 1.0,
             at_end: end >= 1.0 && end.fract() == 0.0,
         };
@@ -250,15 +300,98 @@ impl SpmpVco {
     }
 }
 
-/// Moments of `2 (p + w u + c u²) − 1` on `u ∈ [0, 1]`: the saw before any wrap.
-/// All higher moments are zero.
+/// Draws `2 frac(phase) − 1` for a rising phase `p + w u + c u²` that jumps to the given values
+/// at the `sync` times. Returns the phase at the end, in `[0, 1)`.
 #[inline]
-fn eventless_saw_moments(p: f64, w: f64, c: f64) -> [f64; 3] {
-    [
-        2.0 * (p + 0.5 * w + c / 3.0) - 1.0,
-        (w + c) / 3.0,
-        c / 15.0,
-    ]
+fn draw_saw<C: Canvas>(out: &mut Tap<C>, [p, w, c]: [f64; 3], sync: &[(f64, f64)]) -> f64 {
+    out.curve([2.0 * p - 1.0, 2.0 * w, 2.0 * c]);
+    let at = |u: f64| (c * u + w) * u;
+    // the phase is `offset + w u + c u²`
+    let mut offset = p;
+    for &(until, reset) in sync.iter().chain([&(1.0, f64::NAN)]) {
+        while offset + at(until) >= 1.0 {
+            out.step(rising_root(offset - 1.0, w, c), -2.0);
+            offset -= 1.0;
+        }
+        if !reset.is_nan() {
+            out.step(until, 2.0 * (reset - offset - at(until)));
+            offset = reset - at(until);
+        }
+    }
+    offset + at(1.0)
+}
+
+/// Draws a `±1` pulse, high while the phase is below a duty that ramps across the tick, for a
+/// phase that outruns the duty and wraps at most once.
+#[inline]
+fn draw_pulse<C: Canvas>(out: &mut Tap<C>, [p, w, c]: [f64; 3], end: f64, duty: [f64; 2]) {
+    let slew = duty[1] - duty[0];
+    out.curve([if p < duty[0] { 1.0 } else { -1.0 }, 0.0, 0.0]);
+    // the falling edge of this cycle, and of the next one if the phase gets that far
+    for cycle in [0.0, 1.0] {
+        let offset = p - cycle - duty[0];
+        if offset < 0.0 && end - cycle > duty[1] {
+            out.step(rising_root(offset, w - slew, c), -2.0);
+        }
+    }
+    if end >= 1.0 {
+        out.step(rising_root(p - 1.0, w, c), 2.0);
+    }
+}
+
+/// [`draw_pulse`] for any duty and with hard sync: collects every time at which the comparator
+/// could switch and looks at its state between them.
+fn draw_any_pulse<C: Canvas>(
+    out: &mut Tap<C>,
+    [p, w, c]: [f64; 3],
+    duty: [f64; 2],
+    sync: &[(f64, f64)],
+) {
+    const MOST: usize = 24;
+    let slew = duty[1] - duty[0];
+    let at = |u: f64| (c * u + w) * u;
+    let mut level = f64::NAN;
+    let (mut from, mut offset) = (0.0, p);
+    for &(until, reset) in sync.iter().chain([&(1.0, f64::NAN)]) {
+        // wraps, and the crossings of phase and duty in each cycle
+        let mut cuts = [until; MOST];
+        let mut n = 0;
+        let mut cut = |u: f64| {
+            if u > from && u < until && n < MOST {
+                cuts[n] = u;
+                n += 1;
+            }
+        };
+        let mut cycle = (offset + at(from)).floor();
+        while cycle <= offset + at(until) {
+            cut(rising_root(offset - cycle, w, c));
+            let (a, b) = (offset - cycle - duty[0], w - slew);
+            let root = (b * b - 4.0 * a * c).max(0.0).sqrt();
+            // both roots, in the form that does not cancel
+            let q = -0.5 * (b + root.copysign(b));
+            cut(q / c);
+            cut(a / q);
+            cycle += 1.0;
+        }
+        cuts[..n].sort_unstable_by(f64::total_cmp);
+        let mut left = from;
+        for right in cuts[..n].iter().copied().chain([until]) {
+            if right > left {
+                let mid = 0.5 * (left + right);
+                let phase = offset + at(mid);
+                let now = if phase - phase.floor() < slew.mul_add(mid, duty[0]) { 1.0 } else { -1.0 };
+                if level.is_nan() {
+                    out.curve([now, 0.0, 0.0]);
+                } else if now.to_bits() != level.to_bits() {
+                    out.step(left, now - level);
+                }
+                level = now;
+                left = right;
+            }
+        }
+        from = until;
+        offset = reset - at(until);
+    }
 }
 
 /// Root in `[0, 1]` of `a + b u + c u²`, rising through zero on the tick (`a ≤ 0`).
@@ -293,56 +426,10 @@ fn add_step(mu: &mut Moments, u: f64, height: f64) {
     }
 }
 
-/// Adds a tick of the `±1` pulse with no sync reset. `wrap` is the time of the phase wrap.
-#[inline]
-fn add_pulse(
-    mix: &mut Moments,
-    phase: &PhasePoly,
-    end: f64,
-    duty: [f64; 2],
-    wrap: Option<f64>,
-    gain: f64,
-) {
-    let [start, rate, curve, ..] = phase.c;
-    let slew = duty[1] - duty[0];
-    if slew >= rate.min(rate + 2.0 * curve) {
-        // the duty moves faster than the phase, so the comparator can also switch back
-        let (pulse, _) = project_tick(&[*phase], &pulse_shape(duty), &[]);
-        add_scaled(mix, &pulse, gain);
-        return;
-    }
-    mix[0] += if start < duty[0] { gain } else { -gain };
-    // the falling edge of this cycle, and of the next one if the phase gets that far
-    for cycle in [0.0, 1.0] {
-        let offset = start - cycle - duty[0];
-        if offset < 0.0 && end - cycle > duty[1] {
-            add_step(mix, rising_root(offset, rate - slew, curve), -2.0 * gain);
-        }
-    }
-    if let Some(u) = wrap {
-        add_step(mix, u, 2.0 * gain);
-    }
-}
-
-/// `±1` pulse, high while the phase is below a duty that ramps across the tick.
-fn pulse_shape(duty: [f64; 2]) -> Shape {
-    Shape::Pulse {
-        duty: PhasePoly::unit([duty[0], duty[1] - duty[0], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
-        pam: PhasePoly::unit([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
-        dc_balanced: false,
-    }
-}
-
-#[inline]
-fn add_scaled(mix: &mut Moments, moments: &Moments, gain: f64) {
-    for (m, x) in mix.iter_mut().zip(moments) {
-        *m = gain.mul_add(*x, *m);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cb_spmp::exact::{Shape, project_tick};
     use std::f64::consts::{PI, TAU};
 
     const SR: f64 = 44_100.0;
@@ -453,21 +540,40 @@ mod tests {
         assert!(drift < 1e-8, "follower is not periodic with its leader: {drift:e}");
     }
 
-    /// Runs `osc(sample) -> (hz, pw)` and compares every tick with the crate's own
-    /// `project_tick` on the same phase polynomial.
-    fn assert_matches_projection(saw: bool, osc: impl Fn(f64) -> (f64, f64)) {
+    /// `±1` pulse, high while the phase is below a duty that ramps across the tick.
+    fn pulse_shape(duty: [f64; 2]) -> Shape {
+        Shape::Pulse {
+            duty: PhasePoly::unit([duty[0], duty[1] - duty[0], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            pam: PhasePoly::unit([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            dc_balanced: false,
+        }
+    }
+
+    /// Runs `osc(sample) -> (hz, pw)`, optionally synced to a leader, and compares every tick
+    /// with the crate's own `project_tick` on the same phase polynomial and resets.
+    fn assert_matches_projection(saw: bool, leader_hz: Option<f64>, osc: impl Fn(f64) -> (f64, f64)) {
+        let mut leader = SpmpVco::new(SR);
         let mut vco = SpmpVco::new(SR);
         let shape_gain = if saw { 1.0 } else { 0.5 };
         for i in 0..20_000 {
             let (hz, pw) = osc(f64::from(i) / SR);
             let duty1 = 0.08 + 0.84 * pw;
             let duty0 = vco.duty.unwrap_or(duty1);
+            if let Some(hz) = leader_hz {
+                let mut unheard = SILENT_PAIR;
+                leader.step_host(hz, 0.5, false, false, None, 0.0, &mut unheard);
+            }
+            let sync = leader_hz.map(|_| &leader.sync_out);
             let mut mix = SILENT_PAIR;
-            vco.step_host(hz, pw, saw, !saw, None, shape_gain, &mut mix);
+            vco.step_host(hz, pw, saw, !saw, sync, shape_gain, &mut mix);
             let duties = [duty0, 0.5 * (duty0 + duty1), duty1];
             for k in 0..2 {
                 let shape = if saw { Shape::Saw } else { pulse_shape([duties[k], duties[k + 1]]) };
-                let (exact, end) = project_tick(&[vco.sync_out[k].phase], &shape, &[]);
+                let mut resets = vec![];
+                if let Some(l) = sync.map(|s| s[k]).filter(|l| l.wrapped) {
+                    sync_events(&[l.phase], 0.0, TzSyncMode::RisingEdgeOnly, &mut resets);
+                }
+                let (exact, end) = project_tick(&[vco.sync_out[k].phase], &shape, &resets);
                 for (d, (x, y)) in exact.iter().zip(&mix[k]).enumerate() {
                     let err = (x * shape_gain - y).abs();
                     assert!(err < 1e-12, "sample {i} tick {k} moment {d}: off by {err:e}");
@@ -483,17 +589,27 @@ mod tests {
         for saw in [true, false] {
             // steady, low to the 22 kHz limit (where one tick can hold three pulse edges)
             for hz in [55.0, 1_234.5, 7_000.0, 21_999.0] {
-                assert_matches_projection(saw, |_| (hz, 0.02));
+                assert_matches_projection(saw, None, |_| (hz, 0.02));
             }
             // audio-rate FM and PWM
-            assert_matches_projection(saw, |t| {
+            assert_matches_projection(saw, None, |t| {
                 (
                     3_000.0 + 2_900.0 * (TAU * 1_234.5 * t).sin(),
                     0.5 + 0.45 * (TAU * 987.6 * t).sin(),
                 )
             });
             // PWM faster than the phase: the comparator switches back within a cycle
-            assert_matches_projection(saw, |t| (60.0, 0.5 + 0.45 * (TAU * 2_000.0 * t).sin()));
+            assert_matches_projection(saw, None, |t| (60.0, 0.5 + 0.45 * (TAU * 2_000.0 * t).sin()));
+            // hard sync, alone and with FM and PWM at audio rate
+            for leader in [441.7, 3_001.3, 17_003.0] {
+                assert_matches_projection(saw, Some(leader), |_| (5_678.9, 0.3));
+                assert_matches_projection(saw, Some(leader), |t| {
+                    (
+                        9_000.0 + 8_000.0 * (TAU * 1_234.5 * t).sin(),
+                        0.5 + 0.45 * (TAU * 1_987.6 * t).sin(),
+                    )
+                });
+            }
         }
     }
 }

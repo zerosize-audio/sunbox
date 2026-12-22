@@ -66,7 +66,7 @@ Behind the pages a dim 3D model of the synth turns to frame each one. The SETUP 
 - An LFO sent to the VCA without an envelope as its modifier is heard even when no key is held. The manual says the hardware does this too. In the factory bank it happens with Star Time (035) and Voxy Lady (156).
 - LFO DELAY only works with KEY on, because the delay starts with the note.
 - The plugin is an instrument with a stereo output. The hardware's external audio input isn't there yet, so EXT IN as a routing source is silent.
-- On an Apple silicon Mac it plays four notes at about 11 times real time. The more voices sound, the more it needs, so an older machine may struggle.
+- On an Apple silicon Mac it plays four notes at about 8 times real time. The more voices sound, the more it needs, so an older machine may struggle.
 - macOS on Apple silicon is where this gets played and tested. Windows and Linux builds haven't been tried, so bug reports are welcome.
 - The plugin makes no network requests.
 
@@ -87,6 +87,6 @@ Tests that need JoMoX's files look for them in `private-os/`, which git ignores,
 
 ## License and credits
 
-The code is [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer, and the built-in waves are CC0. The VST3 build links [vst3-sys](https://github.com/RustAudio/vst3-sys), which is GPL-3.0, so that applies to VST3 binaries. The VCOs use [cb-spmp](https://github.com/zerosize-audio/cb-spmp), the editor [zerosize-ui](https://github.com/zerosize-audio/ui). Plugin framework: [nih-plug](https://github.com/robbert-vdh/nih-plug).
+The code is [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer, and the built-in waves are CC0. The VST3 build links [vst3-sys](https://github.com/RustAudio/vst3-sys), which is GPL-3.0, so that applies to VST3 binaries. The VCOs use [cb-spmp](https://github.com/zerosize-audio/cb-spmp), the filter and VCA [exco](https://github.com/zerosize-audio/exco), and the editor [zerosize-ui](https://github.com/zerosize-audio/ui). Plugin framework: [nih-plug](https://github.com/robbert-vdh/nih-plug).
 
 This is an independent project, not affiliated with or endorsed by JoMoX. JoMoX and SunSyn are trademarks of JoMoX GmbH. Please get the OS, presets and waves from JoMoX and don't redistribute them with this plugin.

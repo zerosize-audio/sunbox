@@ -9,6 +9,7 @@ description = "Sunbox pure silicon emulator core with CB-SPMP analogue oscillato
 [dependencies]
 cb-spmp = { workspace = true }
 miniz_oxide = "0.9"
+exco = { workspace = true }
 
 [lints]
 workspace = true

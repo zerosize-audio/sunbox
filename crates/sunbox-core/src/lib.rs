@@ -7,7 +7,8 @@
 //! - Embedded 759-word Texas Instruments TMS320C25 RCO wavetable/FM DSP executes at its native
 //!   `35,381.4 Hz` loop rate reading an 8-bank external Wave Flash (CC0 1.0 default or user-loaded).
 //! - Discrete analogue VCO 1 & VCO 2 per voice (16 oscillators total) are built directly on
-//!   `cb-spmp` (exact Legendre moment projection of the continuous waveform).
+//!   `cb-spmp` (exact continuous waveforms), and the VCF and VCA behind them on `exco`
+//!   (the circuit's differential equations, solved on those waveforms).
 //! - 8 discrete analog voice cards emulate the 13-bit 32-ch S&H CV mux, 4-pole morphable X-Pole
 //!   LP/HP analog VCF, 2 analog RC envelopes, 4 analog routing elements, VCA, and stereo panning.
 
@@ -32,6 +33,7 @@ pub mod lfo;
 pub mod loader;
 pub mod pic17c44;
 pub mod tms320c25;
+mod vcf;
 pub mod vco;
 pub mod voice;
 
