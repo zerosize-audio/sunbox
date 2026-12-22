@@ -19,6 +19,7 @@ compile_error!("There's currently no software rendering support for egui");
 
 /// Re-export for convenience.
 pub use egui_baseview::egui;
+pub use egui_baseview::next_repaint;
 #[cfg(feature = "opengl")]
 pub use egui_baseview::egui_glow;
 

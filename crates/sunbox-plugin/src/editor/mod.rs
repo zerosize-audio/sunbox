@@ -1612,6 +1612,7 @@ pub fn create(params: Arc<SunboxParams>, shared: Arc<Shared>) -> Option<Box<dyn 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nih_plug_egui::next_repaint;
     use nih_plug::prelude::GuiContext;
 
     struct DummyGuiContext;
@@ -1638,6 +1639,25 @@ mod tests {
             }
         }
         fn set_state(&self, _state: nih_plug::prelude::PluginState) {}
+    }
+
+    #[test]
+    fn idle_background_keeps_painting_on_fast_displays() {
+        // Each frame runs a pass that asks for a repaint in 33 ms, however short the frame is.
+        for frame_ms in [4, 7, 15, 16] {
+            let start = Instant::now();
+            let (mut due, mut painted) = (Some(start), 0);
+            for ms in (0..2000).step_by(frame_ms) {
+                let now = start + Duration::from_millis(ms);
+                let paint = due.is_some_and(|t| now >= t);
+                painted += i32::from(paint);
+                due = next_repaint(due, paint, now, Duration::from_millis(33));
+            }
+            assert!(
+                (40..=61).contains(&painted),
+                "{painted} in 2 s at {frame_ms} ms"
+            );
+        }
     }
 
     #[test]
