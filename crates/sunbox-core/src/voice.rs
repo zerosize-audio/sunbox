@@ -323,7 +323,9 @@ const BIPOLAR: f64 = 0.5;
 /// (in their own units) and VCA gain. Estimates; cutoff moves over [`CUTOFF_OCT`]. The VCA depth
 /// is fitted to a recording of "Snarussel", which shows no trace of its full-amount routings.
 const ROUTING_PW: f64 = 0.9;
-const ROUTING_RESO: f64 = 1.1;
+/// Chosen by ear: twice this buries the sample of "WhaleWatch" under whistling bursts, half of it
+/// leaves the routing barely audible in about half the factory presets that use one.
+const ROUTING_RESO: f64 = 0.55;
 const ROUTING_VCF_IN: f64 = 0.84;
 const ROUTING_VCA: f64 = 0.045;
 
@@ -1908,8 +1910,9 @@ mod tests {
     }
 
     /// Level of a held saw with these CVs (0..=1). LFO 1 (Source 1 = 7, constant at `lfo1`) goes
-    /// to VCA AM (Destination 7, stored inverted as 0) through element 1 with this modifier.
-    fn held_level(cvs: &[(usize, f64)], modifier: u8, gate: bool, lfo1: f64) -> f64 {
+    /// through element 1 to the destination and modifier in `latch` (`<5:3>` destination, stored
+    /// inverted, so 0 is VCA AM; `<2:0>` modifier).
+    fn held_level(cvs: &[(usize, f64)], latch: u8, gate: bool, lfo1: f64) -> f64 {
         let mut v = AnalogVoice::new(0, 44_100.0);
         for &(ch, value) in cvs {
             v.cv[ch] = (value * 8160.0) as u16;
@@ -1917,7 +1920,7 @@ mod tests {
             v.on_cv_updated(ch);
         }
         v.write_mmio(1, 0x070F);
-        v.write_mmio(3, u16::from(modifier));
+        v.write_mmio(3, u16::from(latch));
         v.write_mmio(5, 0xFEFE);
         v.write_mmio(2, if gate { 0xC000 } else { 0 });
         let mut sum = 0.0;
@@ -1969,6 +1972,20 @@ mod tests {
         };
         let swing = level(1.0) / level(-1.0);
         assert!(swing > 1.1 && swing < 4.0, "swing {swing:.2}");
+    }
+
+    /// A full routing raises "WhaleWatch" (resonance 106) without making the filter whistle, and
+    /// still starts the whistle from a setting that is close to it.
+    #[test]
+    fn full_routing_to_resonance_whistles_only_from_a_high_setting() {
+        let level = |resonance, lfo1| {
+            let cvs = [(cv::CUTOF, 0.6), (cv::VEAMT, 1.0), (cv::E2SUS, 1.0), (cv::RESON, resonance),
+                (cv::R1AMT, 1.0)];
+            held_level(&cvs, 2 << 3, true, lfo1) // Destination 5, VCF Reso
+        };
+        assert!(level(106.0 / 255.0, 1.0) < 1e-3);
+        assert!(level(0.7, 0.0) < 1e-3);
+        assert!(level(0.7, 1.0) > 1e-2);
     }
 
     /// Envelope 1 sweeps the filter over the whole cutoff range at full amount and over a quarter
