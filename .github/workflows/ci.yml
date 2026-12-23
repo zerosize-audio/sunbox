@@ -97,7 +97,7 @@ jobs:
             plutil -replace CFBundleVersion -string "$version" "$bundle/Contents/Info.plist"
             codesign --force --sign - "$bundle"
             codesign --verify --strict "$bundle"
-            lipo "$bundle/Contents/MacOS/sunbox" -verify_arch x86_64 arm64
+            [[ "$(lipo -archs "$bundle/Contents/MacOS/sunbox")" == "x86_64 arm64" ]]
           done
 
       - name: Load the plugins
