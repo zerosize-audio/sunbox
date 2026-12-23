@@ -718,9 +718,11 @@ impl AnalogVoice {
         if listening && prev.was_idle {
             let mut unheard = SILENT_PAIR;
             let (f1, f2) = (prev.vco1_base_hz, prev.vco2_base_hz);
-            prev.vco1.step_host(f1, 0.5, false, false, None, 0.0, &mut unheard);
+            prev.vco1
+                .step_host(f1, 0.5, false, false, None, 0.0, &mut unheard);
             let leader = ((prev.latch[3] & 0x40) != 0).then_some(&prev.vco1.sync_out);
-            prev.vco2.step_host(f2, 0.5, false, false, leader, 0.0, &mut unheard);
+            prev.vco2
+                .step_host(f2, 0.5, false, false, leader, 0.0, &mut unheard);
         }
         [prev.vco1.raw_out, prev.vco2.raw_out]
     }
@@ -906,7 +908,10 @@ impl AnalogVoice {
     /// `prev_saws` comes from [`Self::previous_voice_saws`].
     #[inline]
     fn drive_filter(&mut self, feed: Feed, prev_saws: [f64; 2]) -> bool {
-        let Feed { rco: [rco1, rco2], lfo } = feed;
+        let Feed {
+            rco: [rco1, rco2],
+            lfo,
+        } = feed;
         // 1. Update Analog RC Envelopes 1 & 2 from firmware gate bits (`0x44<6:7>`).
         let env1_gate = (self.latch[2] & 0x40) != 0;
         let env2_gate = (self.latch[2] & 0x80) != 0;
@@ -1030,17 +1035,34 @@ impl AnalogVoice {
         for x in &mut self.vcf.input {
             x.clear();
         }
-        self.vco1
-            .step_host(f1, pw1, vco1_saw, vco1_pulse, None, vc1_lv * 0.31, &mut self.vcf.input);
+        self.vco1.step_host(
+            f1,
+            pw1,
+            vco1_saw,
+            vco1_pulse,
+            None,
+            vc1_lv * 0.31,
+            &mut self.vcf.input,
+        );
         let leader = vco2_hard_sync.then_some(&self.vco1.sync_out);
-        self.vco2
-            .step_host(f2, pw2, vco2_saw, vco2_pulse, leader, vc2_lv * 0.31, &mut self.vcf.input);
+        self.vco2.step_host(
+            f2,
+            pw2,
+            vco2_saw,
+            vco2_pulse,
+            leader,
+            vc2_lv * 0.31,
+            &mut self.vcf.input,
+        );
 
         let g_noi = noi_lv * 0.25;
         let (mix_n0, mix_n1) = if mix_pink { (p0, p1) } else { (n0, n1) };
         let (hiss0, hiss1) = (mix_n0 * g_noi, mix_n1 * g_noi);
         let sampled = rco1 * rc1_lv * 0.28 + rco2 * rc2_lv * 0.28 + dest_mod[6] * ROUTING_VCF_IN;
-        let (from, hiss) = self.prev_input.replace((sampled, hiss1)).unwrap_or((sampled, hiss0));
+        let (from, hiss) = self
+            .prev_input
+            .replace((sampled, hiss1))
+            .unwrap_or((sampled, hiss0));
         let middle = 0.5 * (from + sampled);
         self.vcf.input[0].add_line(from + hiss, middle + hiss0);
         self.vcf.input[1].add_line(middle + hiss0, sampled + hiss1);
@@ -1153,7 +1175,10 @@ mod tests {
         for word in [0x8000, 0x0000, 0x8000] {
             v.write_mmio(3, word); // Restart pulse
         }
-        assert!(run(&mut v, 4_410) < 0.01, "Restart must not touch the envelopes");
+        assert!(
+            run(&mut v, 4_410) < 0.01,
+            "Restart must not touch the envelopes"
+        );
         v.write_mmio(2, 0x0000);
         v.write_mmio(2, 0xC000);
         assert!(run(&mut v, 4_410) > 0.99, "the gate pulse must retrigger");
@@ -1220,12 +1245,14 @@ mod tests {
                     .map_or(f64::INFINITY, |n| n as f64 / FS as f64)
             };
             let hold = usize::MAX;
-            let attack =
-                stage_seconds([0xA0, 0x80, 0, 0], hold, |p, min| p < 0x0C && min + 1 < p);
+            let attack = stage_seconds([0xA0, 0x80, 0, 0], hold, |p, min| p < 0x0C && min + 1 < p);
             let decay = stage_seconds([0, 0x80, 0, 0], hold, |p, _| p > 0x32);
             let release = stage_seconds([0, 0, 0xFF, 0x80], FS * 6 / 100, |p, _| p > 0x32);
             for (stage, secs) in [("attack", attack), ("decay", decay), ("release", release)] {
-                assert!((0.95..=1.05).contains(&secs), "envelope {env} {stage}: {secs:.2} s");
+                assert!(
+                    (0.95..=1.05).contains(&secs),
+                    "envelope {env} {stage}: {secs:.2} s"
+                );
             }
         }
     }
@@ -1246,7 +1273,10 @@ mod tests {
                 10.0 * (re * re + im * im).log10()
             };
             let slope = (response(8_000.0) - response(62.5)) / 7.0;
-            assert!((-3.4..=-2.6).contains(&slope), "slope {slope:.2} dB/octave at {fs}");
+            assert!(
+                (-3.4..=-2.6).contains(&slope),
+                "slope {slope:.2} dB/octave at {fs}"
+            );
             let mut rng = 1u64;
             let (mut e_in, mut e_out) = (0.0, 0.0);
             for _ in 0..400_000 {
@@ -1259,7 +1289,10 @@ mod tests {
                 e_out += out * out;
             }
             let ratio = (e_out / e_in).sqrt();
-            assert!((0.85..=1.15).contains(&ratio), "level ratio {ratio:.3} at {fs}");
+            assert!(
+                (0.85..=1.15).contains(&ratio),
+                "level ratio {ratio:.3} at {fs}"
+            );
         }
     }
 
@@ -1295,7 +1328,10 @@ mod tests {
             }
         }
         let sb_db = 20.0 * sb_peak.max(1e-12).log10();
-        assert!(sb_db < -90.0, "stopband attenuation too weak: {sb_db:.2} dB");
+        assert!(
+            sb_db < -90.0,
+            "stopband attenuation too weak: {sb_db:.2} dB"
+        );
     }
 
     /// Of the 630-odd routings in the factory presets none uses an amount of 1..=27, so the
@@ -1306,10 +1342,19 @@ mod tests {
         assert_eq!(routing_gain(0.0), 0.0);
         assert_eq!(routing_gain(28.0 / 255.0), 0.0);
         assert!((routing_gain(1.0) - 1.0).abs() < 1e-9);
-        assert!((1..=255).all(|a| routing_gain(f64::from(a) / 255.0) >= routing_gain(f64::from(a - 1) / 255.0)));
+        assert!(
+            (1..=255)
+                .all(|a| routing_gain(f64::from(a) / 255.0)
+                    >= routing_gain(f64::from(a - 1) / 255.0))
+        );
         // "Low String" 32, "Hold it now" 44: a vibrato of cents, not semitones.
         let cents = |amount: f64| 1200.0 * VCO_FM_OCT * BIPOLAR * routing_gain(amount / 255.0);
-        assert!(cents(32.0) < 5.0 && cents(44.0) < 15.0, "{} {}", cents(32.0), cents(44.0));
+        assert!(
+            cents(32.0) < 5.0 && cents(44.0) < 15.0,
+            "{} {}",
+            cents(32.0),
+            cents(44.0)
+        );
     }
 
     /// Level of a held saw with these CVs (0..=1). LFO 1 (Source 1 = 7, constant at `lfo1`) goes
@@ -1330,7 +1375,10 @@ mod tests {
         v.write_mmio(2, if gate { 0xC000 } else { 0 });
         let mut sum = 0.0;
         for i in 0..22_050 {
-            let feed = |_| Feed { lfo: [lfo1, 0.0], ..Feed::default() };
+            let feed = |_| Feed {
+                lfo: [lfo1, 0.0],
+                ..Feed::default()
+            };
             let (y, _) = AnalogVoice::step_all(&mut cards, &mut filters, &mut 1, feed);
             if i >= 11_025 {
                 sum += y * y;
@@ -1345,11 +1393,20 @@ mod tests {
     #[expect(clippy::float_cmp, reason = "the VCA must be exactly shut")]
     fn routing_into_the_vca_is_added_to_the_envelope() {
         let level = |modifier, gate| {
-            let cvs = [(cv::VC1LV, 1.0), (cv::CUTOF, 1.0), (cv::VEAMT, 0.5), (cv::E2SUS, 1.0),
-                (cv::E1SUS, 1.0), (cv::R1AMT, 1.0)];
+            let cvs = [
+                (cv::VC1LV, 1.0),
+                (cv::CUTOF, 1.0),
+                (cv::VEAMT, 0.5),
+                (cv::E2SUS, 1.0),
+                (cv::E1SUS, 1.0),
+                (cv::R1AMT, 1.0),
+            ];
             held_level(&cvs, modifier, gate, 1.0)
         };
-        assert!(level(0, false) > 0.001, "a constant amount opens the VCA without a key");
+        assert!(
+            level(0, false) > 0.001,
+            "a constant amount opens the VCA without a key"
+        );
         assert_eq!(level(3, false), 0.0, "Envelope 1 as modifier keeps it shut");
     }
 
@@ -1358,12 +1415,20 @@ mod tests {
     #[test]
     fn vca_follows_the_square_of_envelope_2() {
         let level = |sustain, amount| {
-            let cvs = [(cv::VC1LV, 0.2), (cv::CUTOF, 1.0), (cv::VEAMT, amount), (cv::E2SUS, sustain)];
+            let cvs = [
+                (cv::VC1LV, 0.2),
+                (cv::CUTOF, 1.0),
+                (cv::VEAMT, amount),
+                (cv::E2SUS, sustain),
+            ];
             held_level(&cvs, 0, true, 0.0)
         };
         let db = |a: f64, b: f64| 20.0 * (a / b).log10();
         let sustain = db(level(0.5, 1.0), level(1.0, 1.0));
-        assert!((sustain + 12.0).abs() < 0.7, "half sustain: {sustain:.1} dB");
+        assert!(
+            (sustain + 12.0).abs() < 0.7,
+            "half sustain: {sustain:.1} dB"
+        );
         let amount = db(level(1.0, 0.5), level(1.0, 1.0));
         assert!((amount + 6.0).abs() < 0.7, "half amount: {amount:.1} dB");
     }
@@ -1373,8 +1438,13 @@ mod tests {
     #[test]
     fn full_routing_does_not_chop_the_vca() {
         let level = |lfo1| {
-            let cvs = [(cv::VC1LV, 0.5), (cv::CUTOF, 1.0), (cv::VEAMT, 142.0 / 255.0),
-                (cv::E2SUS, 84.0 / 255.0), (cv::R1AMT, 1.0)];
+            let cvs = [
+                (cv::VC1LV, 0.5),
+                (cv::CUTOF, 1.0),
+                (cv::VEAMT, 142.0 / 255.0),
+                (cv::E2SUS, 84.0 / 255.0),
+                (cv::R1AMT, 1.0),
+            ];
             held_level(&cvs, 0, true, lfo1)
         };
         let swing = level(1.0) / level(-1.0);
@@ -1386,8 +1456,13 @@ mod tests {
     #[test]
     fn full_routing_to_resonance_whistles_only_from_a_high_setting() {
         let level = |resonance, lfo1| {
-            let cvs = [(cv::CUTOF, 0.6), (cv::VEAMT, 1.0), (cv::E2SUS, 1.0), (cv::RESON, resonance),
-                (cv::R1AMT, 1.0)];
+            let cvs = [
+                (cv::CUTOF, 0.6),
+                (cv::VEAMT, 1.0),
+                (cv::E2SUS, 1.0),
+                (cv::RESON, resonance),
+                (cv::R1AMT, 1.0),
+            ];
             held_level(&cvs, 2 << 3, true, lfo1) // Destination 5, VCF Reso
         };
         assert!(level(106.0 / 255.0, 1.0) < 1e-3);
@@ -1400,8 +1475,14 @@ mod tests {
     #[test]
     fn filter_envelope_amount_is_linear() {
         let level = |cutoff, amount| {
-            let cvs = [(cv::VC1LV, 0.5), (cv::VEAMT, 1.0), (cv::E2SUS, 1.0), (cv::E1SUS, 1.0),
-                (cv::CUTOF, cutoff), (cv::FEAMT, amount)];
+            let cvs = [
+                (cv::VC1LV, 0.5),
+                (cv::VEAMT, 1.0),
+                (cv::E2SUS, 1.0),
+                (cv::E1SUS, 1.0),
+                (cv::CUTOF, cutoff),
+                (cv::FEAMT, amount),
+            ];
             held_level(&cvs, 0, true, 0.0)
         };
         for (amount, cutoff) in [(0.5, 0.5), (1.0, 1.0)] {

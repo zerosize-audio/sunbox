@@ -10,11 +10,11 @@ use nih_plug_egui::egui::{Align2, CornerRadius, Rect, Sense, Stroke, StrokeKind,
 use zerosize_ui::{KnobSize, Label, Segment, Skin, Type, metrics, paint_tracked, rule};
 
 use crate::editor::widgets::{at, deep_knob, named_stepper};
-use crate::editor::{EditorUi, ROUTING_DEST_LABELS, ROUTING_MOD_LABELS, ROUTING_SRC1_LABELS, ROUTING_SRC2_LABELS};
-use crate::engine::Control;
-use crate::patch_model::{
-    CV_DEST_NAMES, MOD_CURVE_LABELS, SingleDeepParams, format_ctrl_source,
+use crate::editor::{
+    EditorUi, ROUTING_DEST_LABELS, ROUTING_MOD_LABELS, ROUTING_SRC1_LABELS, ROUTING_SRC2_LABELS,
 };
+use crate::engine::Control;
+use crate::patch_model::{CV_DEST_NAMES, MOD_CURVE_LABELS, SingleDeepParams, format_ctrl_source};
 
 const ROUTING_SUBVIEWS: [&str; 3] = [
     "ANALOG ROUTING (4)",
@@ -43,7 +43,9 @@ impl EditorUi {
             ui,
             Rect::from_min_size(pos2(x0, 156.0), vec2(span, 40.0)),
             |ui| {
-                ui.add(Segment::new(&mut self.routing_subview, &ROUTING_SUBVIEWS).caption("MATRIX"));
+                ui.add(
+                    Segment::new(&mut self.routing_subview, &ROUTING_SUBVIEWS).caption("MATRIX"),
+                );
             },
         );
         at(

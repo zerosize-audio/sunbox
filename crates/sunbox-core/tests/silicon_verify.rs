@@ -14,9 +14,9 @@
 
 use std::time::Instant;
 
+use sunbox_core::SunboxEngine;
 use sunbox_core::loader::{FirmwareImage, discover_local_firmware};
 use sunbox_core::voice::cv;
-use sunbox_core::SunboxEngine;
 
 fn load_fw_or_skip() -> Option<FirmwareImage> {
     let Some(path) = discover_local_firmware() else {
@@ -78,15 +78,15 @@ fn firmware_loader_parses_mid_bin_and_zip() {
     let mut zip = Vec::with_capacity(30 + name.len() + mid_bytes.len());
     zip.extend_from_slice(b"PK\x03\x04");
     zip.extend_from_slice(&20u16.to_le_bytes()); // version
-    zip.extend_from_slice(&0u16.to_le_bytes());  // flags
-    zip.extend_from_slice(&0u16.to_le_bytes());  // method = stored
-    zip.extend_from_slice(&0u16.to_le_bytes());  // time
-    zip.extend_from_slice(&0u16.to_le_bytes());  // date
-    zip.extend_from_slice(&0u32.to_le_bytes());  // crc (unchecked by loader)
+    zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+    zip.extend_from_slice(&0u16.to_le_bytes()); // method = stored
+    zip.extend_from_slice(&0u16.to_le_bytes()); // time
+    zip.extend_from_slice(&0u16.to_le_bytes()); // date
+    zip.extend_from_slice(&0u32.to_le_bytes()); // crc (unchecked by loader)
     zip.extend_from_slice(&(mid_bytes.len() as u32).to_le_bytes());
     zip.extend_from_slice(&(mid_bytes.len() as u32).to_le_bytes());
     zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    zip.extend_from_slice(&0u16.to_le_bytes());  // extra len
+    zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
     zip.extend_from_slice(name);
     zip.extend_from_slice(&mid_bytes);
 
@@ -118,7 +118,10 @@ fn unmodified_firmware_boots_pic17c44_and_tms320c25() {
     assert!(eng.is_booted());
     assert!(report.panel_ok, "panel handshake did not complete");
     assert!(report.dsp_running, "TMS320C25 RCO DSP did not start");
-    assert!(report.voice0_cv_writes >= 32, "CV mux scan did not complete");
+    assert!(
+        report.voice0_cv_writes >= 32,
+        "CV mux scan did not complete"
+    );
     assert!(eng.bus.dsp.frame_count > 0, "TMS320C25 executed 0 frames");
 }
 
@@ -170,7 +173,10 @@ fn midi_note_on_produces_non_silent_audio_through_vcos_and_rcos() {
         (f1 - 130.81).abs() < 6.0,
         "VCO 1 pitch should track C4 @ 16' (~130.81 Hz), got {f1:.2} Hz"
     );
-    assert!(rco_inc > 0x0500, "TMS320C25 RCO 1 freq inc not updated by firmware");
+    assert!(
+        rco_inc > 0x0500,
+        "TMS320C25 RCO 1 freq inc not updated by firmware"
+    );
 
     // Send Note Off and confirm envelope releases cleanly.
     eng.note_off(0, 60, 0);
@@ -185,6 +191,7 @@ fn midi_note_on_produces_non_silent_audio_through_vcos_and_rcos() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines, reason = "one session, checked step by step")]
 fn midi_cc_and_sysex_mutate_hardware_registers_and_spectrum() {
     let Some(fw) = load_fw_or_skip() else {
         return;
@@ -244,8 +251,8 @@ fn midi_cc_and_sysex_mutate_hardware_registers_and_spectrum() {
     let pw_before = eng.bus.voices[0].cv[cv::VC1PW];
     let rco_wave_before = eng.bus.dsp.prog_ram[0x02D0];
 
-    eng.control_change(0, 88, 5);   // VCO 1 Saw -> Pulse (0x42<6> = 1)
-    eng.control_change(0, 26, 20);  // VCO 1 narrow Pulse Width
+    eng.control_change(0, 88, 5); // VCO 1 Saw -> Pulse (0x42<6> = 1)
+    eng.control_change(0, 26, 20); // VCO 1 narrow Pulse Width
     eng.control_change(0, 102, 18); // RCO 1 Wave #18
     eng.render_stereo(&mut tmp_l, &mut tmp_r);
 
@@ -256,7 +263,10 @@ fn midi_cc_and_sysex_mutate_hardware_registers_and_spectrum() {
         "[CC-OSC] latch0 0x{latch_before:02X}->0x{latch_after:02X}, \
          VC1PW {pw_before}->{pw_after}, RCO1_wave 0x{rco_wave_before:04X}->0x{rco_wave_after:04X}"
     );
-    assert_ne!(latch_before, latch_after, "CC 88 did not mutate voice latch");
+    assert_ne!(
+        latch_before, latch_after,
+        "CC 88 did not mutate voice latch"
+    );
     assert!(pw_after < pw_before, "CC 26 did not lower VC1PW CV");
     assert_ne!(
         rco_wave_before, rco_wave_after,
@@ -270,7 +280,11 @@ fn midi_cc_and_sysex_mutate_hardware_registers_and_spectrum() {
     eng.render_stereo(&mut tmp_l, &mut tmp_r);
     let bank_after = eng.cpu.gpr[0][0x3B - 0x20];
     println!("[SYSEX-BANK] F0 31 0D 79 03 F7 -> PIC RAM 0x3B: {bank_before} -> {bank_after}");
-    assert_eq!(bank_after & 7, 3, "SysEx Wave Bank Select did not update PIC RAM 0x3B");
+    assert_eq!(
+        bank_after & 7,
+        3,
+        "SysEx Wave Bank Select did not update PIC RAM 0x3B"
+    );
 
     // 4b. Live Direct SRAM Write SysEx (`F0 31 3E 66 00 ... F7`, verified at 0x0AF0..=0x0B20)
     let syx_target: u16 = 0x8780;
@@ -279,7 +293,9 @@ fn midi_cc_and_sysex_mutate_hardware_registers_and_spectrum() {
     eng.send_sysex_sram_write(0, syx_target, &[marker]);
     eng.render_stereo(&mut tmp_l, &mut tmp_r);
     let readback = eng.bus.sram[usize::from(syx_target - 0x8000)];
-    println!("[SYSEX-SRAM] F0 31 3E 66 write 0x{marker:04X} -> SRAM[0x{syx_target:04X}] = 0x{readback:04X}");
+    println!(
+        "[SYSEX-SRAM] F0 31 3E 66 write 0x{marker:04X} -> SRAM[0x{syx_target:04X}] = 0x{readback:04X}"
+    );
     assert_eq!(
         readback, marker,
         "PIC17C44 live SysEx handler did not write expected word to external SRAM"
@@ -323,14 +339,19 @@ fn firmware_writes_wave_dumps_from_flash_0x0400() {
     let mut eng = SunboxEngine::new(44_100.0);
     eng.load_firmware(&fw).expect("boot");
     eng.send_sysex_wave_bank(2);
-    let words: Vec<u16> = (0..300u16).map(|i| i.wrapping_mul(0x1235) ^ 0x8001).collect();
+    let words: Vec<u16> = (0..300u16)
+        .map(|i| i.wrapping_mul(0x1235) ^ 0x8001)
+        .collect();
     let mut msg = vec![0xF0, 0x31, 0x42, 0x66, 0x20];
     for [lo, hi] in words.iter().map(|w| w.to_le_bytes()) {
         msg.extend([lo >> 7, lo & 0x7F, hi >> 7, hi & 0x7F]);
     }
     eng.send_midi(&msg);
     run_midi(&mut eng, msg.len());
-    assert_eq!(eng.bus.wave_flash.bank_slice(2)[0x0400..0x0400 + 300], words[..]);
+    assert_eq!(
+        eng.bus.wave_flash.bank_slice(2)[0x0400..0x0400 + 300],
+        words[..]
+    );
 }
 
 #[test]
@@ -354,7 +375,10 @@ fn firmware_receives_the_factory_preset_file_into_the_slots_the_importer_uses() 
     eng.send_midi(&dump[..5 + presets * 4]);
     run_midi(&mut eng, presets * 4);
     let stored = &eng.bus.sram[0x0500..0x0500 + presets];
-    assert!(stored.iter().eq(&words[..presets]), "the presets must arrive unchanged");
+    assert!(
+        stored.iter().eq(&words[..presets]),
+        "the presets must arrive unchanged"
+    );
 }
 
 #[test]
@@ -374,8 +398,8 @@ fn isolated_cb_spmp_vcos_and_tms320c25_rcos_both_sound_via_firmware_mixer_ccs() 
     eng.control_change(0, 14, 115); // bright filter
     eng.control_change(0, 21, 127); // VCO 1 full
     eng.control_change(0, 22, 127); // VCO 2 full
-    eng.control_change(0, 23, 0);   // RCO 1 mute
-    eng.control_change(0, 24, 0);   // RCO 2 mute
+    eng.control_change(0, 23, 0); // RCO 1 mute
+    eng.control_change(0, 24, 0); // RCO 2 mute
     eng.render_stereo(&mut settle_l, &mut settle_r);
     eng.note_on(0, 60, 110);
     eng.render_stereo(&mut buf_l, &mut buf_r);
@@ -391,8 +415,14 @@ fn isolated_cb_spmp_vcos_and_tms320c25_rcos_both_sound_via_firmware_mixer_ccs() 
     let tms_rco_rms = rms(&buf_l[2_205..]);
 
     println!("[ISOLATION] CB-SPMP VCOs RMS={vco_rms:.4}, TMS320C25 RCOs RMS={tms_rco_rms:.4}");
-    assert!(vco_rms > 0.03, "CB-SPMP VCOs produced insufficient audio: {vco_rms}");
-    assert!(tms_rco_rms > 0.03, "TMS320C25 RCOs produced insufficient audio: {tms_rco_rms}");
+    assert!(
+        vco_rms > 0.03,
+        "CB-SPMP VCOs produced insufficient audio: {vco_rms}"
+    );
+    assert!(
+        tms_rco_rms > 0.03,
+        "TMS320C25 RCOs produced insufficient audio: {tms_rco_rms}"
+    );
 }
 
 #[test]
@@ -457,7 +487,10 @@ fn polyphonic_realtime_benchmark_and_demo_wav() {
 
     assert!(all_l.iter().all(|s| s.is_finite()));
     assert!(all_r.iter().all(|s| s.is_finite()));
-    assert!(overall_rms > 0.03, "polyphonic render RMS too low: {overall_rms}");
+    assert!(
+        overall_rms > 0.03,
+        "polyphonic render RMS too low: {overall_rms}"
+    );
     assert!(peak <= 1.0, "output exceeded 1.0 full scale: {peak}");
     #[cfg(not(debug_assertions))]
     assert!(
@@ -528,9 +561,21 @@ fn lfo_1_routed_to_the_cutoff_sweeps_the_filter() {
     eng.render_stereo(&mut settle_l, &mut settle_r);
 
     let v = &eng.bus.voices[0];
-    assert_eq!(v.latch[0] & 7, 7, "R1 Src1 must decode to hardware 7 (LFO1)");
-    assert_eq!(v.latch[5] & 7, 0, "R1 Mod must decode to hardware 0 (CONST)");
-    assert_eq!((!v.latch[5] >> 3) & 7, 4, "R1 Dest must decode to hardware 4 (CUTOFF)");
+    assert_eq!(
+        v.latch[0] & 7,
+        7,
+        "R1 Src1 must decode to hardware 7 (LFO1)"
+    );
+    assert_eq!(
+        v.latch[5] & 7,
+        0,
+        "R1 Mod must decode to hardware 0 (CONST)"
+    );
+    assert_eq!(
+        (!v.latch[5] >> 3) & 7,
+        4,
+        "R1 Dest must decode to hardware 4 (CUTOFF)"
+    );
     assert_eq!(v.latch[8] & 1, 0, "R1 must be active (off bit = 0)");
 
     // Play note and measure spectral brightness modulation across 10 windows of 40 ms
@@ -613,8 +658,14 @@ fn assert_no_crackle(label: &str, l: &[f32]) {
             spikes += 1;
         }
     }
-    println!("[CRACKLE-OK] {label:26} RMS={:.4} max_diff={max_diff:.4} spikes={spikes}", rms(l));
-    assert_eq!(spikes, 0, "{label} had {spikes} crackle spikes (max_diff={max_diff:.4})");
+    println!(
+        "[CRACKLE-OK] {label:26} RMS={:.4} max_diff={max_diff:.4} spikes={spikes}",
+        rms(l)
+    );
+    assert_eq!(
+        spikes, 0,
+        "{label} had {spikes} crackle spikes (max_diff={max_diff:.4})"
+    );
 }
 
 /// Scans the first four presets for digital crackling.
@@ -730,7 +781,10 @@ fn arpeggiator_plays_from_the_tmr0_interrupt() {
         }
     }
     // 120 BPM at 8 ticks per beat = 16 notes per second.
-    assert!((30..=34).contains(&starts), "expected about 32 arpeggio notes in 2 s, got {starts}");
+    assert!(
+        (30..=34).contains(&starts),
+        "expected about 32 arpeggio notes in 2 s, got {starts}"
+    );
 }
 
 #[test]
@@ -774,7 +828,10 @@ fn noise_colour_switch_selects_pink_or_white() {
         hf_ratio(&out)
     };
     let (white, pink) = (brightness(32), brightness(33));
-    assert!(pink < white * 0.6, "pink {pink:.4} must be darker than white {white:.4}");
+    assert!(
+        pink < white * 0.6,
+        "pink {pink:.4} must be darker than white {white:.4}"
+    );
 }
 
 #[test]
@@ -806,16 +863,29 @@ fn pole_offsets_take_full_effect_at_a_steady_cutoff() {
 /// routed signal is all that sounds. `source` and `modifier` are hardware indices.
 fn routed(fw: &FirmwareImage, second: bool, source: u8, modifier: u8, note: u8) -> Vec<f32> {
     let mut eng = boot_settled(fw);
-    for (cc, v) in (20..=24).map(|cc| (cc, 0)).chain([(14, 127), (15, 0), (75, 0)]) {
+    for (cc, v) in (20..=24)
+        .map(|cc| (cc, 0))
+        .chain([(14, 127), (15, 0), (75, 0)])
+    {
         eng.control_change(0, cc, v);
     }
     let (on, off) = if second { (62, 31) } else { (31, 62) };
-    for (cc, v) in [(on, 8 - source), (off, 0), (63, 8 - modifier), (68, 2), (40, 120)] {
+    for (cc, v) in [
+        (on, 8 - source),
+        (off, 0),
+        (63, 8 - modifier),
+        (68, 2),
+        (40, 120),
+    ] {
         eng.control_change(0, cc, v);
     }
     run_midi(&mut eng, 48);
     let latch = eng.bus.voices[0].latch;
-    assert_eq!((latch[0] >> if second { 3 } else { 0 }) & 7, source, "source latch");
+    assert_eq!(
+        (latch[0] >> if second { 3 } else { 0 }) & 7,
+        source,
+        "source latch"
+    );
     assert_eq!(latch[5] & 7, modifier, "modifier latch");
     eng.note_on(0, note, 110);
     render(&mut eng, 8_820);
@@ -836,7 +906,11 @@ fn even_harmonic(x: &[f32], hz: f64) -> f64 {
         re.hypot(im)
     };
     // the VCO is calibrated to a few cents, so take the strongest partial near each harmonic
-    let near = |f: f64| (-8..=8).map(|d| amp(f + f64::from(d) * 0.5)).fold(0.0, f64::max);
+    let near = |f: f64| {
+        (-8..=8)
+            .map(|d| amp(f + f64::from(d) * 0.5))
+            .fold(0.0, f64::max)
+    };
     near(2.0 * hz) / near(hz)
 }
 
@@ -848,10 +922,19 @@ fn routing_taps_saw_and_pulse_whichever_waveform_is_selected() {
         let saw = routed(&fw, second, 0, 0, 57);
         let pulse = routed(&fw, second, 1, 0, 57);
         let (h_saw, h_pulse) = (even_harmonic(&saw, 220.0), even_harmonic(&pulse, 220.0));
-        println!("[ROUT] source {}: saw h2/h1 {h_saw:.3}, pulse {h_pulse:.3}", 1 + u8::from(second));
-        assert!(rms(&saw) > 0.01 && rms(&pulse) > 0.01, "both taps must sound");
+        println!(
+            "[ROUT] source {}: saw h2/h1 {h_saw:.3}, pulse {h_pulse:.3}",
+            1 + u8::from(second)
+        );
+        assert!(
+            rms(&saw) > 0.01 && rms(&pulse) > 0.01,
+            "both taps must sound"
+        );
         assert!((0.35..0.65).contains(&h_saw), "saw tap: h2/h1 = {h_saw:.3}");
-        assert!((h_saw - h_pulse).abs() > 0.1, "pulse tap: h2/h1 = {h_pulse:.3}");
+        assert!(
+            (h_saw - h_pulse).abs() > 0.1,
+            "pulse tap: h2/h1 = {h_pulse:.3}"
+        );
     }
 }
 
@@ -870,14 +953,20 @@ fn routing_sources_and_modifiers_follow_the_panel_order() {
     // Source 5 is the previous voice's VCO, which runs although that voice is silent.
     for second in [false, true] {
         let pv = level(second, 5, 0);
-        assert!(pv > 0.01, "previous-voice tap (source 2: {second}) is silent: {pv:.5}");
+        assert!(
+            pv > 0.01,
+            "previous-voice tap (source 2: {second}) is silent: {pv:.5}"
+        );
     }
 
     // Modifier 5 is RCO 1 at audio rate; 3 and 4 are the envelopes, which hold the saw's level.
     let direct = level(false, 0, 0);
     assert!(level(false, 0, 5) > 0.005, "RCO 1 modifier is silent");
     let env2 = level(false, 0, 4);
-    assert!(env2 > 0.005 && env2 <= direct * 1.05, "Envelope 2 modifier: {env2:.4} of {direct:.4}");
+    assert!(
+        env2 > 0.005 && env2 <= direct * 1.05,
+        "Envelope 2 modifier: {env2:.4} of {direct:.4}"
+    );
 }
 
 #[test]
@@ -887,7 +976,15 @@ fn routing_key_voltage_rises_with_pitch() {
     let opening = |note: u8| {
         let hf = |amount: u8| {
             let mut eng = boot_settled(&fw);
-            for (cc, v) in [(14, 30), (75, 0), (31, 4), (62, 0), (63, 8), (68, 4), (40, amount)] {
+            for (cc, v) in [
+                (14, 30),
+                (75, 0),
+                (31, 4),
+                (62, 0),
+                (63, 8),
+                (68, 4),
+                (40, amount),
+            ] {
                 eng.control_change(0, cc, v);
             }
             run_midi(&mut eng, 24);
@@ -899,7 +996,10 @@ fn routing_key_voltage_rises_with_pitch() {
     };
     let (low, high) = (opening(36), opening(72));
     println!("[ROUT] key voltage opens the filter {low:.2}x at C2, {high:.2}x at C5");
-    assert!(high > low * 1.2, "key voltage must rise with pitch: {low:.2} at C2, {high:.2} at C5");
+    assert!(
+        high > low * 1.2,
+        "key voltage must rise with pitch: {low:.2} at C2, {high:.2} at C5"
+    );
 }
 
 /// Boots with `latch[4]<7>` (VCO 1 Restart) set or clear through the OS's own patch loader.
@@ -939,9 +1039,16 @@ fn restart_starts_vco_1_at_the_same_point_on_every_note() {
     };
     let (on, off) = (starts(true), starts(false));
     println!("[RESTART] on {on:.3?}\n[RESTART] off {off:.3?}");
-    assert!(on.iter().all(|s| s.abs() < 0.03), "restarted saw must begin at zero: {on:.3?}");
-    let spread = off.iter().copied().fold(f64::MIN, f64::max) - off.iter().copied().fold(f64::MAX, f64::min);
-    assert!(spread > 0.8, "a free-running saw starts anywhere: {off:.3?}");
+    assert!(
+        on.iter().all(|s| s.abs() < 0.03),
+        "restarted saw must begin at zero: {on:.3?}"
+    );
+    let spread =
+        off.iter().copied().fold(f64::MIN, f64::max) - off.iter().copied().fold(f64::MAX, f64::min);
+    assert!(
+        spread > 0.8,
+        "a free-running saw starts anywhere: {off:.3?}"
+    );
 }
 
 #[test]
@@ -959,7 +1066,10 @@ fn restart_does_not_change_the_level_of_a_note() {
         rms(&render(&mut eng, 22_050))
     };
     let ratio = level(true) / level(false);
-    assert!((ratio - 1.0).abs() < 0.02, "Restart changed the note's level: {ratio:.4}");
+    assert!(
+        (ratio - 1.0).abs() < 0.02,
+        "Restart changed the note's level: {ratio:.4}"
+    );
 }
 
 /// `JoMoX`'s filter tuning (Global -> Tune -> Filter): the firmware loads its "Filter Calib" patch
@@ -977,11 +1087,17 @@ fn filter_calibration_patch_whistles_an_octave_above_vco_1() {
     render(&mut eng, 22_050);
     let whistle = render(&mut eng, 44_100);
     assert!(rms(&whistle) > 1e-3, "the filter must self-oscillate");
-    let rising = whistle.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+    let rising = whistle
+        .windows(2)
+        .filter(|w| w[0] < 0.0 && w[1] >= 0.0)
+        .count();
     let voice = (eng.bus.active_voice_mask.trailing_zeros() as usize).min(7);
     let vco = eng.bus.voices[voice].vco_freq_hz(0, 2);
     let octaves = (rising as f64 / vco).log2();
-    assert!((octaves - 1.0).abs() < 0.05, "{rising} Hz against VCO 1 at {vco:.1} Hz: {octaves:.2} octaves");
+    assert!(
+        (octaves - 1.0).abs() < 0.05,
+        "{rising} Hz against VCO 1 at {vco:.1} Hz: {octaves:.2} octaves"
+    );
 }
 
 /// CC 59 is the panel's LFO 1 Delay (manual, controller table): the LFO works at full level with
@@ -1005,6 +1121,12 @@ fn lfo_delay_knob_holds_the_lfo_back_at_the_start_of_a_note() {
         }
         peak
     };
-    assert!(peak_after_note(0) > 0.9, "no delay must leave the LFO at full level");
-    assert!(peak_after_note(127) < 1e-3, "the longest delay must hold the LFO back");
+    assert!(
+        peak_after_note(0) > 0.9,
+        "no delay must leave the LFO at full level"
+    );
+    assert!(
+        peak_after_note(127) < 1e-3,
+        "the longest delay must hold the LFO back"
+    );
 }

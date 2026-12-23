@@ -39,7 +39,6 @@ use zerosize_ui::Skin;
 
 const NATIVE_PPP: f32 = 2.0; // Retina 2x (1600x1200 at default 800x600 window)
 
-#[cfg(target_os = "macos")]
 mod cgl {
     use super::*;
 
@@ -116,8 +115,7 @@ mod cgl {
             );
 
             let mut cgl_ctx: CGLContextObj = std::ptr::null_mut();
-            let err =
-                unsafe { CGLCreateContext(pix, std::ptr::null_mut(), &raw mut cgl_ctx) };
+            let err = unsafe { CGLCreateContext(pix, std::ptr::null_mut(), &raw mut cgl_ctx) };
             unsafe {
                 CGLDestroyPixelFormat(pix);
             }
@@ -130,7 +128,9 @@ mod cgl {
 
             let gl_lib_path =
                 CString::new("/System/Library/Frameworks/OpenGL.framework/OpenGL").unwrap();
-            let handle = unsafe { dlopen(gl_lib_path.as_ptr(), 1 /* RTLD_LAZY */) };
+            let handle = unsafe {
+                dlopen(gl_lib_path.as_ptr(), 1 /* RTLD_LAZY */)
+            };
             assert!(!handle.is_null(), "dlopen OpenGL.framework failed");
 
             let gl = Arc::new(unsafe {
@@ -337,7 +337,7 @@ fn resolve_fw_path() -> PathBuf {
     panic!("Set SYNTH_FW_PATH=/path/to/SUNOS_202.MID (or place it in private-os/)");
 }
 
-fn main() {
+pub fn main() {
     let out_dir = std::env::args()
         .nth(1)
         .map_or_else(|| PathBuf::from("screenshots"), PathBuf::from);
@@ -428,7 +428,10 @@ fn main() {
         }
     }
     println!("Captured {collected} live silicon audio frames (peak={peak:.4})");
-    assert!(peak > 0.01, "Expected audible silicon signal, got peak={peak}");
+    assert!(
+        peak > 0.01,
+        "Expected audible silicon signal, got peak={peak}"
+    );
 
     // Seed interesting routing slots & filter morph for visual inspection of live curves.
     let params = Arc::new(SunboxParams::default());
@@ -493,5 +496,8 @@ fn main() {
     }
 
     drop(worker);
-    println!("All Retina screenshots rendered cleanly to {}", out_dir.display());
+    println!(
+        "All Retina screenshots rendered cleanly to {}",
+        out_dir.display()
+    );
 }

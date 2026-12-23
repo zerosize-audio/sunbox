@@ -54,9 +54,7 @@ impl AnalyzerRing {
     #[allow(clippy::missing_panics_doc)]
     pub fn new(sample_rate: f32) -> Self {
         let make_buf = || -> Box<[AtomicU32; ANALYZER_RING_LEN]> {
-            let v: Vec<AtomicU32> = (0..ANALYZER_RING_LEN)
-                .map(|_| AtomicU32::new(0))
-                .collect();
+            let v: Vec<AtomicU32> = (0..ANALYZER_RING_LEN).map(|_| AtomicU32::new(0)).collect();
             v.into_boxed_slice()
                 .try_into()
                 .expect("exact analyzer ring length")
@@ -193,7 +191,10 @@ pub enum Control {
     StoreSinglePreset { slot: u8, words: Box<[u16; 64]> },
     /// Load an imported bank into the NVRAM preset slots. `stored` is its copy on disk, reloaded
     /// whenever the OS boots.
-    ImportPresetBank { bank: Box<PresetBank>, stored: PathBuf },
+    ImportPresetBank {
+        bank: Box<PresetBank>,
+        stored: PathBuf,
+    },
     /// Switch Single vs 8-Part Multi mode and load Multi preset (`0..=127`) through OS `0x49AE`.
     SetMultiMode {
         enabled: bool,
@@ -562,7 +563,10 @@ fn worker_loop(
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner) = *words;
                     let (ref_cc, ref_extra) = extract_ccs_from_words(&words);
-                    *shared.stored_cc.lock().unwrap_or_else(PoisonError::into_inner) = ref_cc;
+                    *shared
+                        .stored_cc
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = ref_cc;
                     *shared
                         .stored_extra_cc
                         .lock()
@@ -617,7 +621,10 @@ fn worker_loop(
                     let res = std::fs::write(&dest, bytes);
                     let notice = match res {
                         Ok(()) => (
-                            format!("EXPORTED 1 MB WAVE ROM TO {}", crate::settings::shown_path(&dest)),
+                            format!(
+                                "EXPORTED 1 MB WAVE ROM TO {}",
+                                crate::settings::shown_path(&dest)
+                            ),
                             false,
                         ),
                         Err(e) => (format!("WAVE ROM EXPORT FAILED: {e}"), true),
@@ -635,8 +642,10 @@ fn worker_loop(
                         shared.sysex_tx_count.fetch_add(1, Ordering::Relaxed);
                     }
                     shared.program_index.store(0, Ordering::Relaxed);
-                    *shared.stored_cc.lock().unwrap_or_else(PoisonError::into_inner) =
-                        PARAM_DEFAULTS;
+                    *shared
+                        .stored_cc
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = PARAM_DEFAULTS;
                     *shared
                         .stored_extra_cc
                         .lock()
@@ -674,8 +683,13 @@ fn worker_loop(
                         extra_ccs,
                     } = *boxed;
                     if engine.is_booted() {
-                        let words =
-                            apply_persisted_patch(&mut engine, shared, &patch, &cc_values, &extra_ccs);
+                        let words = apply_persisted_patch(
+                            &mut engine,
+                            shared,
+                            &patch,
+                            &cc_values,
+                            &extra_ccs,
+                        );
                         loaded_cc.track(&words);
                     }
                 }
@@ -1030,7 +1044,10 @@ fn select_single_preset(engine: &mut SunboxEngine, shared: &Arc<Shared>, slot: u
     }
     shared.program_index.store(slot, Ordering::Relaxed);
     let (ref_cc, ref_extra) = extract_ccs_from_words(&words);
-    *shared.stored_cc.lock().unwrap_or_else(PoisonError::into_inner) = ref_cc;
+    *shared
+        .stored_cc
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = ref_cc;
     *shared
         .stored_extra_cc
         .lock()
@@ -1111,7 +1128,10 @@ fn apply_persisted_patch(
     }
 
     shared.program_index.store(patch.program, Ordering::Relaxed);
-    *shared.stored_cc.lock().unwrap_or_else(PoisonError::into_inner) = *cc_values;
+    *shared
+        .stored_cc
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = *cc_values;
     *shared
         .stored_extra_cc
         .lock()
@@ -1190,7 +1210,9 @@ mod tests {
                 cc_values: ccs,
                 extra_ccs: [(40, 0), (41, 0), (42, 0), (43, 0), (10, 0)],
             })));
-        worker.shared.send(Control::ControlChange { cc: 14, value: 115 });
+        worker
+            .shared
+            .send(Control::ControlChange { cc: 14, value: 115 });
         worker.shared.send(Control::Midi([0x90, 60, 110], 3));
 
         // Drain ~0.25s of stereo audio from the lock-free ring and confirm non-silent output.
@@ -1291,7 +1313,10 @@ mod tests {
 
         let live_words = *worker.shared.patch_words.lock().unwrap();
         let live_name = worker.shared.patch_name.lock().unwrap().clone();
-        assert_eq!(live_name, "Phase6 Test", "firmware did not load deep patch name");
+        assert_eq!(
+            live_name, "Phase6 Test",
+            "firmware did not load deep patch name"
+        );
         assert_eq!(
             (live_words[0x02] >> 8) as u8,
             4,
@@ -1402,7 +1427,10 @@ mod tests {
                 underruns, 0,
                 "DAW {block_size}-sample block @ 48 kHz had {underruns} underruns!"
             );
-            assert!(peak > 0.02, "expected audible chord at {block_size}-sample blocks");
+            assert!(
+                peak > 0.02,
+                "expected audible chord at {block_size}-sample blocks"
+            );
         }
     }
 
@@ -1486,7 +1514,9 @@ mod tests {
         // A live edit runs through NVRAM slot 0, which holds preset 1.
         let mut edited = bank.singles[200];
         edited[0x19] = 0x0055;
-        worker.shared.send(Control::CommitSingleWords(Box::new(edited)));
+        worker
+            .shared
+            .send(Control::CommitSingleWords(Box::new(edited)));
         assert_eq!(run_and_read_patch(&mut worker), edited);
         worker.shared.send(Control::SelectSinglePreset(0));
         assert_eq!(run_and_read_patch(&mut worker), bank.singles[0]);

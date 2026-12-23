@@ -183,7 +183,9 @@ impl EditorUi {
                     ui.add(Label::caption("LAST IMPORT"));
                     ui.add(Label::sub(info));
                 } else {
-                    ui.add(Label::sub("SUPPORTS 8/16/24/32 PCM · 32/64 FLOAT · SMPL LOOP"));
+                    ui.add(Label::sub(
+                        "SUPPORTS 8/16/24/32 PCM · 32/64 FLOAT · SMPL LOOP",
+                    ));
                 }
 
                 if let Some((msg, is_err)) = &self.notice {
@@ -220,12 +222,7 @@ impl EditorUi {
                     self.rom_wave + 1,
                     (u16::from(self.rom_wave) + 4) << 8
                 )));
-                ui.add(
-                    DotGraph::new(&pts)
-                        .size(right_w, 286.0)
-                        .rows(5)
-                        .axis(&axis),
-                );
+                ui.add(DotGraph::new(&pts).size(right_w, 286.0).rows(5).axis(&axis));
             },
         );
 

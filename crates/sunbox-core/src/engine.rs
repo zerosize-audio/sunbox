@@ -291,7 +291,13 @@ impl SunboxEngine {
     /// Switches Single/Multi mode (`0x22<0>`) and, when `enabled` is true, updates Multi NVRAM
     /// slot `multi_idx` (`0xC500 + m * 0x22`) and triggers the running PIC17C44 firmware's
     /// real `Load Multi` routine (`0x49AE`) via MIDI Program Change (`0xC0 | ch, multi_idx`).
-    pub fn apply_multi_mode(&mut self, ch: u8, enabled: bool, multi_idx: u8, multi_words: &[u16; 34]) {
+    pub fn apply_multi_mode(
+        &mut self,
+        ch: u8,
+        enabled: bool,
+        multi_idx: u8,
+        multi_words: &[u16; 34],
+    ) {
         let m = multi_idx & 0x7F;
         self.store_multi_preset_words(m, multi_words);
         if enabled {
@@ -509,14 +515,22 @@ impl SunboxEngine {
             self.bus.lfo.step_sample(dt);
 
             // 4. Sum the active Discrete Analog Voice Cards.
-            let SunboxBus { voices, filters, active_voice_mask, dsp, lfo, .. } = &mut self.bus;
+            let SunboxBus {
+                voices,
+                filters,
+                active_voice_mask,
+                dsp,
+                lfo,
+                ..
+            } = &mut self.bus;
             let rco = |c: usize| {
                 f64::from(dsp.dac_prev[c] + rco_frac * (dsp.dac_out[c] - dsp.dac_prev[c]))
             };
-            let (sum_l, sum_r) = AnalogVoice::step_all(voices, filters, active_voice_mask, |v| Feed {
-                rco: [rco(2 * v), rco(2 * v + 1)],
-                lfo: lfo.voice_outputs(v).into(),
-            });
+            let (sum_l, sum_r) =
+                AnalogVoice::step_all(voices, filters, active_voice_mask, |v| Feed {
+                    rco: [rco(2 * v), rco(2 * v + 1)],
+                    lfo: lfo.voice_outputs(v).into(),
+                });
 
             // 5. Analog Master Output Stage (Smoothed Master Vol `0x8002` ch 8 + 5 Hz DC block + ADAA1 bus glue).
             let master_target = f64::from(self.bus.master_vol) * (1.0 / 255.0) * 0.56;

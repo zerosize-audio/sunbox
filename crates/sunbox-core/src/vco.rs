@@ -39,7 +39,11 @@ impl Canvas for Excitation {
 
     #[inline]
     fn step(&mut self, u: f64, height: f64) {
-        self.add_edge(Edge { t: u, jump: height, bend: 0.0 });
+        self.add_edge(Edge {
+            t: u,
+            jump: height,
+            bend: 0.0,
+        });
     }
 }
 
@@ -68,7 +72,11 @@ struct Tap<'a, C> {
 impl<'a, C: Canvas> Tap<'a, C> {
     #[inline]
     fn new(canvas: &'a mut C, gain: f64) -> Self {
-        Self { canvas, gain, mean: 0.0 }
+        Self {
+            canvas,
+            gain,
+            mean: 0.0,
+        }
     }
 
     #[inline]
@@ -186,7 +194,12 @@ impl SpmpVco {
         vco.set_host_sample_rate(host_sample_rate_hz);
 
         let wrap = PhasePoly::unit([0.75, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-        sync_events(&[wrap], 0.0, TzSyncMode::RisingEdgeOnly, &mut vco.sync_events);
+        sync_events(
+            &[wrap],
+            0.0,
+            TzSyncMode::RisingEdgeOnly,
+            &mut vco.sync_events,
+        );
         vco.sync_events.clear();
         vco
     }
@@ -230,7 +243,11 @@ impl SpmpVco {
         let rates = [rate_start, 0.5 * (rate_start + rate_end), rate_end];
         let duties = [duty_start, 0.5 * (duty_start + duty_end), duty_end];
 
-        let gain = if saw_on && pulse_on { gain * DUAL_WAVE_GAIN } else { gain };
+        let gain = if saw_on && pulse_on {
+            gain * DUAL_WAVE_GAIN
+        } else {
+            gain
+        };
         let saw_gain = if saw_on { gain } else { 0.0 };
         let pulse_gain = if pulse_on { gain } else { 0.0 };
 
@@ -271,7 +288,12 @@ impl SpmpVco {
 
         self.sync_events.clear();
         if let Some(l) = leader {
-            sync_events(&[l.phase], 0.0, TzSyncMode::RisingEdgeOnly, &mut self.sync_events);
+            sync_events(
+                &[l.phase],
+                0.0,
+                TzSyncMode::RisingEdgeOnly,
+                &mut self.sync_events,
+            );
         }
         let mut saw = Tap::new(canvas, saw_gain);
         let phase_end = draw_saw(&mut saw, phase, &self.sync_events);
@@ -289,7 +311,11 @@ impl SpmpVco {
                 self.raw_pulse += 0.5 * pulse.mean;
             }
         }
-        self.phase = if leader.is_some_and(|l| l.at_end) { 0.0 } else { phase_end };
+        self.phase = if leader.is_some_and(|l| l.at_end) {
+            0.0
+        } else {
+            phase_end
+        };
 
         self.sync_out[index] = SyncTick {
             phase: PhasePoly::unit([start, rate[0], curve, 0.0, 0.0, 0.0, 0.0, 0.0]),
@@ -379,7 +405,11 @@ fn draw_any_pulse<C: Canvas>(
             if right > left {
                 let mid = 0.5 * (left + right);
                 let phase = offset + at(mid);
-                let now = if phase - phase.floor() < slew.mul_add(mid, duty[0]) { 1.0 } else { -1.0 };
+                let now = if phase - phase.floor() < slew.mul_add(mid, duty[0]) {
+                    1.0
+                } else {
+                    -1.0
+                };
                 if level.is_nan() {
                     out.curve([now, 0.0, 0.0]);
                 } else if now.to_bits() != level.to_bits() {
@@ -411,7 +441,11 @@ fn add_step(mu: &mut Moments, u: f64, height: f64) {
         let mut d = 0;
         while d < MOMENTS {
             let n = d as f64;
-            t[d] = [(2.0 * n + 1.0) / (n + 1.0), n / (n + 1.0), 0.5 / (2.0 * n + 1.0)];
+            t[d] = [
+                (2.0 * n + 1.0) / (n + 1.0),
+                n / (n + 1.0),
+                0.5 / (2.0 * n + 1.0),
+            ];
             d += 1;
         }
         t
@@ -490,7 +524,12 @@ mod tests {
     #[test]
     fn saw_matches_its_fourier_series_without_aliasing() {
         let bin = 337; // 7.26 kHz
-        let osc = Osc { hz: bin_hz(bin), pw: 0.5, saw: true, pulse: false };
+        let osc = Osc {
+            hz: bin_hz(bin),
+            pw: 0.5,
+            saw: true,
+            pulse: false,
+        };
         let x = render(SR, &osc, None);
         for h in 1..=2 {
             let ideal = 2.0 / (PI * h as f64);
@@ -505,10 +544,18 @@ mod tests {
         let bin = 337;
         let pw = 0.3;
         let duty = 0.08 + 0.84 * pw;
-        let osc = Osc { hz: bin_hz(bin), pw, saw: false, pulse: true };
+        let osc = Osc {
+            hz: bin_hz(bin),
+            pw,
+            saw: false,
+            pulse: true,
+        };
         let x = render(SR, &osc, None);
         let mean = x.iter().sum::<f64>() / x.len() as f64;
-        assert!((mean - (2.0 * duty - 1.0)).abs() < 1e-8, "pulse mean {mean}");
+        assert!(
+            (mean - (2.0 * duty - 1.0)).abs() < 1e-8,
+            "pulse mean {mean}"
+        );
         let ideal = 4.0 / PI * (PI * duty).sin();
         assert!((amplitude(&x, bin) - ideal).abs() < 1e-6);
         let alias = worst_alias(&x, bin);
@@ -518,11 +565,22 @@ mod tests {
     #[test]
     fn hard_sync_locks_the_follower_to_the_leader_period() {
         for (saw, pulse) in [(true, false), (false, true), (true, true)] {
-            let osc = Osc { hz: bin_hz(101) * 2.618, pw: 0.4, saw, pulse };
+            let osc = Osc {
+                hz: bin_hz(101) * 2.618,
+                pw: 0.4,
+                saw,
+                pulse,
+            };
             let x = render(SR, &osc, Some(bin_hz(101)));
             let alias = worst_alias(&x, 101);
-            assert!(alias < 1e-8, "sync alias {alias:e} (saw {saw}, pulse {pulse})");
-            assert!(amplitude(&x, 101) > 0.01, "synced output lost the leader's pitch");
+            assert!(
+                alias < 1e-8,
+                "sync alias {alias:e} (saw {saw}, pulse {pulse})"
+            );
+            assert!(
+                amplitude(&x, 101) > 0.01,
+                "synced output lost the leader's pitch"
+            );
         }
     }
 
@@ -530,14 +588,22 @@ mod tests {
     fn hard_sync_catches_wraps_that_land_on_a_tick_boundary() {
         // 1024 Hz at 65536 ticks/s: a leader period is exactly 64 ticks in binary, so every
         // wrap falls between two ticks
-        let osc = Osc { hz: 1024.0 * 1.37, pw: 0.5, saw: true, pulse: false };
+        let osc = Osc {
+            hz: 1024.0 * 1.37,
+            pw: 0.5,
+            saw: true,
+            pulse: false,
+        };
         let x = render(32_768.0, &osc, Some(1024.0));
         let drift = x
             .iter()
             .zip(&x[64..])
             .map(|(a, b)| (a - b).abs())
             .fold(0.0, f64::max);
-        assert!(drift < 1e-8, "follower is not periodic with its leader: {drift:e}");
+        assert!(
+            drift < 1e-8,
+            "follower is not periodic with its leader: {drift:e}"
+        );
     }
 
     /// `±1` pulse, high while the phase is below a duty that ramps across the tick.
@@ -551,7 +617,11 @@ mod tests {
 
     /// Runs `osc(sample) -> (hz, pw)`, optionally synced to a leader, and compares every tick
     /// with the crate's own `project_tick` on the same phase polynomial and resets.
-    fn assert_matches_projection(saw: bool, leader_hz: Option<f64>, osc: impl Fn(f64) -> (f64, f64)) {
+    fn assert_matches_projection(
+        saw: bool,
+        leader_hz: Option<f64>,
+        osc: impl Fn(f64) -> (f64, f64),
+    ) {
         let mut leader = SpmpVco::new(SR);
         let mut vco = SpmpVco::new(SR);
         let shape_gain = if saw { 1.0 } else { 0.5 };
@@ -568,7 +638,11 @@ mod tests {
             vco.step_host(hz, pw, saw, !saw, sync, shape_gain, &mut mix);
             let duties = [duty0, 0.5 * (duty0 + duty1), duty1];
             for k in 0..2 {
-                let shape = if saw { Shape::Saw } else { pulse_shape([duties[k], duties[k + 1]]) };
+                let shape = if saw {
+                    Shape::Saw
+                } else {
+                    pulse_shape([duties[k], duties[k + 1]])
+                };
                 let mut resets = vec![];
                 if let Some(l) = sync.map(|s| s[k]).filter(|l| l.wrapped) {
                     sync_events(&[l.phase], 0.0, TzSyncMode::RisingEdgeOnly, &mut resets);
@@ -576,10 +650,20 @@ mod tests {
                 let (exact, end) = project_tick(&[vco.sync_out[k].phase], &shape, &resets);
                 for (d, (x, y)) in exact.iter().zip(&mix[k]).enumerate() {
                     let err = (x * shape_gain - y).abs();
-                    assert!(err < 1e-12, "sample {i} tick {k} moment {d}: off by {err:e}");
+                    assert!(
+                        err < 1e-12,
+                        "sample {i} tick {k} moment {d}: off by {err:e}"
+                    );
                 }
-                let next = if k == 0 { vco.sync_out[1].phase.c[0] } else { vco.phase };
-                assert!((end - end.floor() - next).abs() < 1e-12, "sample {i} tick {k}: phase");
+                let next = if k == 0 {
+                    vco.sync_out[1].phase.c[0]
+                } else {
+                    vco.phase
+                };
+                assert!(
+                    (end - end.floor() - next).abs() < 1e-12,
+                    "sample {i} tick {k}: phase"
+                );
             }
         }
     }
@@ -599,7 +683,9 @@ mod tests {
                 )
             });
             // PWM faster than the phase: the comparator switches back within a cycle
-            assert_matches_projection(saw, None, |t| (60.0, 0.5 + 0.45 * (TAU * 2_000.0 * t).sin()));
+            assert_matches_projection(saw, None, |t| {
+                (60.0, 0.5 + 0.45 * (TAU * 2_000.0 * t).sin())
+            });
             // hard sync, alone and with FM and PWM at audio rate
             for leader in [441.7, 3_001.3, 17_003.0] {
                 assert_matches_projection(saw, Some(leader), |_| (5_678.9, 0.3));

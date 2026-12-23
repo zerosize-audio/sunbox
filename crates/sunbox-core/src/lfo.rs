@@ -13,7 +13,9 @@ const DELAY_MIN_S: f64 = 0.015;
 #[derive(Debug, Clone)]
 enum RxState {
     Idle,
-    StartLow { fall_cycle: u64 },
+    StartLow {
+        fall_cycle: u64,
+    },
     Receiving {
         rise_cycle: u64,
         bit_idx: u8,
@@ -121,7 +123,13 @@ impl LfoChannel {
                     let q = if p < 0.75 { p } else { p - 1.0 };
                     1.0 - 4.0 * (q - 0.25).abs()
                 }
-                3 => if p < 0.5 { 1.0 } else { -1.0 },
+                3 => {
+                    if p < 0.5 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                }
                 _ => self.sh_val,
             }
         };
@@ -376,7 +384,10 @@ impl LfoCoProc {
     #[inline(always)]
     #[must_use]
     pub fn voice_outputs(&self, voice: usize) -> (f64, f64) {
-        (self.channels[voice * 2].out, self.channels[voice * 2 + 1].out)
+        (
+            self.channels[voice * 2].out,
+            self.channels[voice * 2 + 1].out,
+        )
     }
 }
 
@@ -390,7 +401,11 @@ mod tests {
         for (raw, manual_hz) in [(4080, 121.0), (128, 3.5)] {
             ch.set_speed(raw);
             let ratio = ch.freq_hz / manual_hz;
-            assert!((0.95..1.05).contains(&ratio), "speed {raw}: {} Hz", ch.freq_hz);
+            assert!(
+                (0.95..1.05).contains(&ratio),
+                "speed {raw}: {} Hz",
+                ch.freq_hz
+            );
         }
     }
 
@@ -427,25 +442,37 @@ mod tests {
         let period = 1.0 / (0.0285 * 40.0);
         let at = [0.05, 0.25, 0.45, 0.55, 0.75, 0.95].map(|p| p * period);
         for (wave, want) in [
-            (0, [0.9, 0.5, 0.1, -0.1, -0.5, -0.9]),  // saw down
-            (1, [0.1, 0.5, 0.9, -0.9, -0.5, -0.1]),  // saw up
-            (2, [0.2, 1.0, 0.2, -0.2, -1.0, -0.2]),  // triangle
-            (3, [1.0, 1.0, 1.0, -1.0, -1.0, -1.0]),  // square
+            (0, [0.9, 0.5, 0.1, -0.1, -0.5, -0.9]), // saw down
+            (1, [0.1, 0.5, 0.9, -0.9, -0.5, -0.1]), // saw up
+            (2, [0.2, 1.0, 0.2, -0.2, -1.0, -0.2]), // triangle
+            (3, [1.0, 1.0, 1.0, -1.0, -1.0, -1.0]), // square
         ] {
             for (got, want) in after_trigger(wave, 0xFF, &at).into_iter().zip(want) {
-                assert!((got - want).abs() < 0.03, "shape {wave}: {got:.3}, expected {want}");
+                assert!(
+                    (got - want).abs() < 0.03,
+                    "shape {wave}: {got:.3}, expected {want}"
+                );
             }
         }
         let held = after_trigger(4, 0xFF, &at);
-        assert!(held.iter().all(|v| (v - held[0]).abs() < 1e-3), "S/H must hold: {held:?}");
+        assert!(
+            held.iter().all(|v| (v - held[0]).abs() < 1e-3),
+            "S/H must hold: {held:?}"
+        );
     }
 
     /// The firmware sends the inverted Delay knob: `0xFF` is no delay, not "no LFO".
     #[test]
     fn delay_holds_the_lfo_back_after_a_trigger_only() {
-        assert!(after_trigger(3, 0xFF, &[0.01])[0] > 0.99, "no delay: full level at once");
+        assert!(
+            after_trigger(3, 0xFF, &[0.01])[0] > 0.99,
+            "no delay: full level at once"
+        );
         let longest = after_trigger(3, 0x00, &[0.5, 4.9, 5.1]);
-        assert!(longest[0].abs() < 1e-9 && longest[1].abs() < 1e-9 && longest[2] > 0.99, "{longest:?}");
+        assert!(
+            longest[0].abs() < 1e-9 && longest[1].abs() < 1e-9 && longest[2] > 0.99,
+            "{longest:?}"
+        );
 
         // Without a trigger the LFO runs free, whatever the delay.
         let mut lfo = LfoCoProc::new();

@@ -45,7 +45,10 @@ pub const SYNTH_NAME: &str = "Sunbox";
 
 /// Allocates `N` words of memory directly on the heap: these arrays are too big for the stack.
 fn boxed_words<const N: usize>(fill: u16) -> Box<[u16; N]> {
-    vec![fill; N].into_boxed_slice().try_into().expect("invariant: the vector holds N words")
+    vec![fill; N]
+        .into_boxed_slice()
+        .try_into()
+        .expect("invariant: the vector holds N words")
 }
 
 #[cfg(test)]

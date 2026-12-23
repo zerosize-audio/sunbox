@@ -49,11 +49,23 @@ impl Hd44780Lcd {
     pub fn lines(&self) -> [String; 2] {
         let row0: String = self.chars[0..24]
             .iter()
-            .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { ' ' })
+            .map(|&b| {
+                if (0x20..=0x7E).contains(&b) {
+                    b as char
+                } else {
+                    ' '
+                }
+            })
             .collect();
         let row1: String = self.chars[24..48]
             .iter()
-            .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { ' ' })
+            .map(|&b| {
+                if (0x20..=0x7E).contains(&b) {
+                    b as char
+                } else {
+                    ' '
+                }
+            })
             .collect();
         [row0, row1]
     }
@@ -244,7 +256,7 @@ impl SunboxBus {
             for oct in 0..5 {
                 let raw_val = self.fram[0x2006 + oct * 2];
                 let swapped = raw_val.swap_bytes();
-                self.sram[base + oct * 2] = swapped;     // VCO 1 oct `oct`
+                self.sram[base + oct * 2] = swapped; // VCO 1 oct `oct`
                 self.sram[base + oct * 2 + 1] = swapped; // VCO 2 oct `oct`
             }
             // Slopes (+0x14, +0x15) and signed CV offsets remain 0 (exact nominal 1V/oct).
@@ -443,7 +455,8 @@ impl SunboxBus {
             }
             0x8007 => {
                 self.lcd_data_latch = (word & 0xFF) as u8;
-                self.lcd.write_port(self.lcd_ctrl_latch, self.lcd_data_latch);
+                self.lcd
+                    .write_port(self.lcd_ctrl_latch, self.lcd_data_latch);
             }
             0x8040..=0x807F => {
                 self.mmio_writes = self.mmio_writes.wrapping_add(1);

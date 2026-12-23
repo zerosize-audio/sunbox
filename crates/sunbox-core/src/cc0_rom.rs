@@ -43,7 +43,10 @@ impl WaveFlash {
     #[must_use]
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     pub fn generate_cc0() -> Self {
-        let mut flash = Self { banks: crate::boxed_words(0), cmd_state: 0 };
+        let mut flash = Self {
+            banks: crate::boxed_words(0),
+            cmd_state: 0,
+        };
 
         let mut buf = [0.0f64; WAVE_LEN];
         for bank in 0..WAVE_BANKS {
@@ -276,8 +279,8 @@ fn synthesize_wave(bank: usize, wave_id: usize, t: f64, out: &mut [f64; WAVE_LEN
             }
             // Bank 6: Bit-crushed / Gritty Digital / Percussive waves
             6 => {
-                let raw = (ph + 2.5 * t * (3.0 * ph).sin()).sin()
-                    + 0.4 * (5.0 * ph).cos() * (1.0 - t);
+                let raw =
+                    (ph + 2.5 * t * (3.0 * ph).sin()).sin() + 0.4 * (5.0 * ph).cos() * (1.0 - t);
                 let steps = (3.0 + 12.0 * (1.0 - t)).round();
                 (raw * steps).round() / steps
             }

@@ -96,10 +96,18 @@ impl FilterBank {
     /// Runs one host sample, two ticks, of the cards in `sounding` (bit `v` is card `v`) through
     /// their filters and VCAs. Returns two band-limited samples for each at the 2x rate, 16 ticks
     /// late. The other cards sleep, and their capacitors keep their charge.
-    pub fn process(&mut self, cards: &mut [AnalogVoice; NUM_VOICES], sounding: u8) -> [[f64; 2]; NUM_VOICES] {
+    pub fn process(
+        &mut self,
+        cards: &mut [AnalogVoice; NUM_VOICES],
+        sounding: u8,
+    ) -> [[f64; 2]; NUM_VOICES] {
         let mut out = [[0.0; 2]; NUM_VOICES];
-        let quartets = self.quartets.iter_mut().zip(cards.as_chunks_mut::<LANES>().0);
-        for (q, ((quartet, cards), out)) in quartets.zip(out.as_chunks_mut::<LANES>().0).enumerate() {
+        let quartets = self
+            .quartets
+            .iter_mut()
+            .zip(cards.as_chunks_mut::<LANES>().0);
+        for (q, ((quartet, cards), out)) in quartets.zip(out.as_chunks_mut::<LANES>().0).enumerate()
+        {
             for (l, card) in cards.iter_mut().enumerate() {
                 let sounds = sounding >> (LANES * q + l) & 1 == 1;
                 if !sounds {
@@ -227,7 +235,13 @@ impl Vcf {
                 self.controls.pole[p] = shared.1 * self.tolerance[p];
             }
         }
-        let poles = std::array::from_fn(|p| if cv.switches >> p & 1 == 1 { Pole::Low } else { Pole::High });
+        let poles = std::array::from_fn(|p| {
+            if cv.switches >> p & 1 == 1 {
+                Pole::Low
+            } else {
+                Pole::High
+            }
+        });
         self.poles = poles;
         // The 2-pole switch only moves the output behind pole 2; the resonance runs round all four
         // poles in both modes (manual, 3-6).
@@ -244,7 +258,11 @@ impl Vcf {
         };
         // Poles that are all alike have negative feedback, mixtures have positive.
         let alike = poles.iter().all(|p| *p == poles[0]);
-        self.controls.gain = if alike { RESO_MAKEUP.mul_add(resonance, 1.0) } else { 1.0 };
+        self.controls.gain = if alike {
+            RESO_MAKEUP.mul_add(resonance, 1.0)
+        } else {
+            1.0
+        };
         self.cv = Some(cv);
     }
 
@@ -269,7 +287,12 @@ mod tests {
     const SR: f64 = 44_100.0;
 
     fn cv(cutoff_oct: f64, poles: [f64; 4], switches: u8, resonance: f64) -> Cv {
-        Cv { cutoff_oct, poles, resonance, switches }
+        Cv {
+            cutoff_oct,
+            poles,
+            resonance,
+            switches,
+        }
     }
 
     /// One card in the bank, with its neighbours asleep.
@@ -283,7 +306,10 @@ mod tests {
 
         fn new() -> Self {
             let cards = std::array::from_fn(|v| AnalogVoice::new(v, SR));
-            Self { bank: FilterBank::new(&cards), cards }
+            Self {
+                bank: FilterBank::new(&cards),
+                cards,
+            }
         }
 
         fn vcf(&mut self) -> &mut Vcf {
@@ -336,10 +362,13 @@ mod tests {
 
     fn dft_mag(samples: &[f64], freq_hz: f64, sr: f64) -> f64 {
         let w = std::f64::consts::TAU * freq_hz / sr;
-        let (re, im) = samples.iter().enumerate().fold((0.0, 0.0), |(re, im), (i, x)| {
-            let (s, c) = (w * i as f64).sin_cos();
-            (re + x * c, im - x * s)
-        });
+        let (re, im) = samples
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(re, im), (i, x)| {
+                let (s, c) = (w * i as f64).sin_cos();
+                (re + x * c, im - x * s)
+            });
         2.0 * re.hypot(im) / samples.len() as f64
     }
 
@@ -353,7 +382,10 @@ mod tests {
             hz
         };
         let (four, two) = (whistle_hz(0x0F), whistle_hz(0x1F));
-        assert!((four - two).abs() < 0.01, "4-pole {four} Hz, 2-pole {two} Hz");
+        assert!(
+            (four - two).abs() < 0.01,
+            "4-pole {four} Hz, 2-pole {two} Hz"
+        );
     }
 
     #[test]
@@ -374,11 +406,19 @@ mod tests {
             (0x11u8, "2P-1L3H", false),
         ] {
             let (hz, rms, _) = whistle(cv(base_oct, [0.0; 4], l43, 0.86));
-            println!("[VCF-OSC] {label:8} RMS={rms:.4} freq={hz:.1} Hz (expected {expected_hz:.1} Hz)");
-            assert!(rms > 0.14 && rms < 1.6, "{label} self-oscillation RMS out of range: {rms:.4}");
+            println!(
+                "[VCF-OSC] {label:8} RMS={rms:.4} freq={hz:.1} Hz (expected {expected_hz:.1} Hz)"
+            );
+            assert!(
+                rms > 0.14 && rms < 1.6,
+                "{label} self-oscillation RMS out of range: {rms:.4}"
+            );
             if check_pitch {
                 let ratio = hz / expected_hz;
-                assert!((0.80..=1.15).contains(&ratio), "{label} drifted: {hz:.1} Hz, not {expected_hz:.1} Hz");
+                assert!(
+                    (0.80..=1.15).contains(&ratio),
+                    "{label} drifted: {hz:.1} Hz, not {expected_hz:.1} Hz"
+                );
             }
         }
     }
@@ -386,10 +426,14 @@ mod tests {
     #[test]
     fn the_filter_remains_stable_with_staggered_poles_and_hot_drive() {
         for l43 in 0..32 {
-            let wave = |i: usize| 2.0 * (std::f64::consts::TAU * 220.0 * i as f64 / (2.0 * SR)).sin();
+            let wave =
+                |i: usize| 2.0 * (std::f64::consts::TAU * 220.0 * i as f64 / (2.0 * SR)).sin();
             let y = filter_only(cv(4.5, [0.0, 0.333, 0.667, 1.0], l43, 1.0), 99, 4_000, wave);
             // the output stage clips at 2.1; band-limiting its corners may overshoot by a tenth
-            assert!(y.iter().all(|y| y.abs() < 2.1 * 1.1), "staggered mode 0x{l43:02X} is unstable");
+            assert!(
+                y.iter().all(|y| y.abs() < 2.1 * 1.1),
+                "staggered mode 0x{l43:02X} is unstable"
+            );
         }
     }
 
@@ -399,7 +443,10 @@ mod tests {
     fn full_resonance_whistle_stays_in_tune_and_close_to_a_sine() {
         let (hz, _, y) = whistle(cv(6.6, [0.0; 4], 0x0F, 1.0));
         let sag = 12.0 * (hz / (FILTER_BASE_HZ * 6.6_f64.exp2())).log2();
-        assert!(sag > -3.5, "whistle sags {sag:.2} semitones at full resonance");
+        assert!(
+            sag > -3.5,
+            "whistle sags {sag:.2} semitones at full resonance"
+        );
         let h3 = dft_mag(&y, 3.0 * hz, 2.0 * SR) / dft_mag(&y, hz, 2.0 * SR);
         assert!(h3 < 0.08, "third harmonic {:.1} dB", 20.0 * h3.log10());
     }
@@ -428,10 +475,16 @@ mod tests {
         };
         let [h1, h2, h3] = run_chain(0.25);
         let thd = h2.hypot(h3) / h1;
-        assert!(thd < 0.025, "soft drive should stay clean, got THD={thd:.4}");
+        assert!(
+            thd < 0.025,
+            "soft drive should stay clean, got THD={thd:.4}"
+        );
         let [h1, h2, h3] = run_chain(1.50);
         let thd = h2.hypot(h3) / h1;
-        assert!(thd > 0.05, "hot drive should saturate warmly, got THD={thd:.4}");
+        assert!(
+            thd > 0.05,
+            "hot drive should saturate warmly, got THD={thd:.4}"
+        );
         assert!(
             h2 / h1 > 0.002 && h3 / h1 > 0.03,
             "expected both 2nd (BJT mismatch) & 3rd (OTA tanh) harmonics: H2/H1={:.4}, H3/H1={:.4}",
@@ -448,7 +501,10 @@ mod tests {
         for low in 0..4 {
             for poles in [[0.0; 4], [0.2, 0.0, 0.1, 0.1], [0.0, 0.2, 0.1, 0.1]] {
                 let (_, rms, _) = whistle(cv(6.0, poles, 1 << low, 1.0));
-                assert!(rms > 0.05, "low-pass at pole {low}, poles {poles:?}: {rms:.4}");
+                assert!(
+                    rms > 0.05,
+                    "low-pass at pole {low}, poles {poles:?}: {rms:.4}"
+                );
             }
             let mut card = Lone::new();
             card.vcf().set_cv(cv(TOP_OCT, [0.0; 4], 1 << low, 1.0));
@@ -458,7 +514,10 @@ mod tests {
                 card.vcf().input.iter_mut().for_each(Excitation::clear);
             }
             let effort = card.effort();
-            assert!(effort.steps <= 3 * 4_000, "low-pass at pole {low}: {effort:?}");
+            assert!(
+                effort.steps <= 3 * 4_000,
+                "low-pass at pole {low}: {effort:?}"
+            );
         }
     }
 
@@ -470,14 +529,26 @@ mod tests {
             let mut card = Lone::new();
             for n in 0..2_000 {
                 let odd = n % 2 == 1;
-                card.vcf().set_cv(cv(if odd { 10.0 } else { 0.0 }, [0.0, 0.3, 0.0, 0.3], l43, f64::from(u8::from(odd))));
+                card.vcf().set_cv(cv(
+                    if odd { 10.0 } else { 0.0 },
+                    [0.0, 0.3, 0.0, 0.3],
+                    l43,
+                    f64::from(u8::from(odd)),
+                ));
                 for x in &mut card.vcf().input {
                     x.clear();
                     x.add_line(-1.0, 1.0);
-                    x.add_edge(Edge { t: 0.61, jump: -2.0, bend: 0.0 });
+                    x.add_edge(Edge {
+                        t: 0.61,
+                        jump: -2.0,
+                        bend: 0.0,
+                    });
                 }
                 let [a, b] = card.process(f64::from(u8::from(odd)));
-                assert!(a.abs() < 2.0 && b.abs() < 2.0, "mode 0x{l43:02X}, sample {n}: {a}, {b}");
+                assert!(
+                    a.abs() < 2.0 && b.abs() < 2.0,
+                    "mode 0x{l43:02X}, sample {n}: {a}, {b}"
+                );
             }
             let effort = card.effort();
             assert_eq!(effort.guarded, 0);

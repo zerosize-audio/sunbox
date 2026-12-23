@@ -202,7 +202,9 @@ impl EditorUi {
                 });
             },
         );
-        for (i, (lbl, idx)) in [("LFO 1 SPEED", 32usize), ("LFO 1 DELAY", 33)].into_iter().enumerate()
+        for (i, (lbl, idx)) in [("LFO 1 SPEED", 32usize), ("LFO 1 DELAY", 33)]
+            .into_iter()
+            .enumerate()
         {
             let cx = x_lfo1 + lfo_w * (i as f32 + 0.5) / 2.0;
             at(
@@ -271,7 +273,9 @@ impl EditorUi {
                 });
             },
         );
-        for (i, (lbl, idx)) in [("LFO 2 SPEED", 34usize), ("LFO 2 DELAY", 35)].into_iter().enumerate()
+        for (i, (lbl, idx)) in [("LFO 2 SPEED", 34usize), ("LFO 2 DELAY", 35)]
+            .into_iter()
+            .enumerate()
         {
             let cx = x_lfo2 + lfo_w * (i as f32 + 0.5) / 2.0;
             at(

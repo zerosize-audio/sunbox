@@ -66,7 +66,10 @@ pub struct FirmwareImage {
 impl fmt::Debug for FirmwareImage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FirmwareImage")
-            .field("header_version", &format_args!("0x{:04X}", self.header_version))
+            .field(
+                "header_version",
+                &format_args!("0x{:04X}", self.header_version),
+            )
             .field("description", &self.description)
             .field("source_sha256", &self.source_sha256)
             .finish_non_exhaustive()
@@ -125,7 +128,10 @@ impl FirmwareImage {
     }
 
     fn from_raw_bytes(raw: &[u8], source_sha256: String) -> Result<Self, LoadError> {
-        if raw.len() < OS_MIN_WORDS * 2 || raw.len() > FRAM_WORDS * 2 || !raw.len().is_multiple_of(2) {
+        if raw.len() < OS_MIN_WORDS * 2
+            || raw.len() > FRAM_WORDS * 2
+            || !raw.len().is_multiple_of(2)
+        {
             return Err(LoadError::ValidationFailed(format!(
                 "expected 65024..=65536 even raw bytes, got {}",
                 raw.len()
@@ -222,10 +228,14 @@ pub fn discover_local_firmware() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    ["private-os/SUNOS_202.MID", "../../private-os/SUNOS_202.MID", "../private-os/SUNOS_202.MID"]
-        .map(PathBuf::from)
-        .into_iter()
-        .find(|path| path.is_file())
+    [
+        "private-os/SUNOS_202.MID",
+        "../../private-os/SUNOS_202.MID",
+        "../private-os/SUNOS_202.MID",
+    ]
+    .map(PathBuf::from)
+    .into_iter()
+    .find(|path| path.is_file())
 }
 
 /// Extracts every SysEx message (`F0 ... F7`) from a `.mid` SMF, raw `.syx`, or `.zip` holding
@@ -252,7 +262,9 @@ pub fn sysex_messages(data: &[u8]) -> Result<Vec<Vec<u8>>, LoadError> {
         })
         .collect();
     if messages.is_empty() {
-        return Err(LoadError::InvalidSysEx("no SysEx message found".to_string()));
+        return Err(LoadError::InvalidSysEx(
+            "no SysEx message found".to_string(),
+        ));
     }
     Ok(messages)
 }
@@ -284,8 +296,9 @@ fn smf_sysex_messages(data: &[u8]) -> Result<Vec<Vec<u8>>, LoadError> {
 
     while pos + 8 <= data.len() {
         let tag = &data[pos..pos + 4];
-        let trk_len = u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
-            as usize;
+        let trk_len =
+            u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                as usize;
         pos += 8;
         let end = pos.saturating_add(trk_len).min(data.len());
         if tag == b"MTrk"
@@ -298,7 +311,9 @@ fn smf_sysex_messages(data: &[u8]) -> Result<Vec<Vec<u8>>, LoadError> {
     }
 
     if messages.is_empty() {
-        return Err(LoadError::InvalidSmf("no SysEx message found in SMF".to_string()));
+        return Err(LoadError::InvalidSmf(
+            "no SysEx message found in SMF".to_string(),
+        ));
     }
     Ok(messages)
 }
@@ -380,10 +395,7 @@ fn decode_sunbox_os_sysex(syx: &[u8]) -> Result<Vec<u8>, LoadError> {
             syx[1], syx[2], syx[3], syx[4]
         )));
     }
-    let payload_end = syx
-        .iter()
-        .position(|&b| b == 0xF7)
-        .unwrap_or(syx.len());
+    let payload_end = syx.iter().position(|&b| b == 0xF7).unwrap_or(syx.len());
     let payload = &syx[5..payload_end];
     if payload.len() < OS_MIN_WORDS * 4 || !payload.len().is_multiple_of(2) {
         return Err(LoadError::InvalidSysEx(format!(

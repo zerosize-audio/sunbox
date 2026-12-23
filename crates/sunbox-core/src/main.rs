@@ -13,8 +13,8 @@
 
 use std::time::Instant;
 
-use sunbox_core::loader::{FirmwareImage, discover_local_firmware};
 use sunbox_core::SunboxEngine;
+use sunbox_core::loader::{FirmwareImage, discover_local_firmware};
 use sunbox_core::vco::{SILENT_PAIR, SpmpKernel, SpmpVco};
 use sunbox_core::voice::{AnalogVoice, Feed};
 
@@ -52,12 +52,12 @@ fn run_bench(voices: usize, seconds: f64, do_profile: bool) {
 
     // Setup resonant filter + modulation + polyphonic chord
     eng.control_change(0, 14, 110); // Filter cutoff
-    eng.control_change(0, 15, 50);  // Resonance
-    eng.control_change(0, 16, 75);  // Filter env amount
+    eng.control_change(0, 15, 50); // Resonance
+    eng.control_change(0, 16, 75); // Filter env amount
     eng.control_change(0, 21, 120); // VCO 1 level
     eng.control_change(0, 22, 110); // VCO 2 level
     eng.control_change(0, 23, 100); // RCO 1 level
-    eng.control_change(0, 24, 90);  // RCO 2 level
+    eng.control_change(0, 24, 90); // RCO 2 level
     let notes: &[u8] = &[48, 55, 60, 64, 67, 71, 74, 79];
     for &n in &notes[..voices.min(notes.len())] {
         eng.note_on(0, n, 104);
@@ -88,7 +88,10 @@ fn run_bench(voices: usize, seconds: f64, do_profile: bool) {
                 eng.note_off(0, n, 0);
             }
         }
-        eng.render_stereo(&mut all_l[rendered..rendered + n], &mut all_r[rendered..rendered + n]);
+        eng.render_stereo(
+            &mut all_l[rendered..rendered + n],
+            &mut all_r[rendered..rendered + n],
+        );
         max_active = max_active.max(eng.active_voices());
         rendered += n;
         step += 1;
@@ -196,10 +199,11 @@ fn profile_subsystems(fw: &FirmwareImage, voices: usize) {
         let t3 = Instant::now();
         for _ in 0..512 {
             let bus = &mut eng.bus;
-            let (left, right) = AnalogVoice::step_all(&mut bus.voices, &mut bus.filters, &mut 0xFF, |v| Feed {
-                rco: [bus.dsp.dac_out[2 * v], bus.dsp.dac_out[2 * v + 1]].map(f64::from),
-                lfo: bus.lfo.voice_outputs(v).into(),
-            });
+            let (left, right) =
+                AnalogVoice::step_all(&mut bus.voices, &mut bus.filters, &mut 0xFF, |v| Feed {
+                    rco: [bus.dsp.dac_out[2 * v], bus.dsp.dac_out[2 * v + 1]].map(f64::from),
+                    lfo: bus.lfo.voice_outputs(v).into(),
+                });
             sink += left + right;
         }
         t_voices += t3.elapsed().as_secs_f64();

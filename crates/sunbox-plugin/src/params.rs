@@ -320,10 +320,30 @@ impl PersistedPatch {
             (!l[7] >> 5) & 7,
         ];
         let srcs = [
-            (l[0] & 7, (l[0] >> 3) & 7, (l[9] & 0x01) != 0, (l[9] & 0x02) != 0),
-            (l[2] & 7, (l[2] >> 3) & 7, (l[9] & 0x04) != 0, (l[9] & 0x08) != 0),
-            (l[3] & 7, (l[3] >> 3) & 7, (l[9] & 0x10) != 0, (l[9] & 0x20) != 0),
-            (l[4] & 7, (l[4] >> 3) & 7, (l[9] & 0x40) != 0, (l[9] & 0x80) != 0),
+            (
+                l[0] & 7,
+                (l[0] >> 3) & 7,
+                (l[9] & 0x01) != 0,
+                (l[9] & 0x02) != 0,
+            ),
+            (
+                l[2] & 7,
+                (l[2] >> 3) & 7,
+                (l[9] & 0x04) != 0,
+                (l[9] & 0x08) != 0,
+            ),
+            (
+                l[3] & 7,
+                (l[3] >> 3) & 7,
+                (l[9] & 0x10) != 0,
+                (l[9] & 0x20) != 0,
+            ),
+            (
+                l[4] & 7,
+                (l[4] >> 3) & 7,
+                (l[9] & 0x40) != 0,
+                (l[9] & 0x80) != 0,
+            ),
         ];
         for i in 0..4 {
             let (s1, s2, s1o, s2o) = srcs[i];
@@ -691,7 +711,10 @@ mod tests {
     use crate::engine::extract_ccs_from_words;
     use crate::os_files::{PresetFile, decode_preset_file};
 
-    fn repack(words: &[u16; 64], edit: impl FnOnce(&mut PersistedPatch, &mut [i32; NUM_CC_PARAMS])) -> [u16; 64] {
+    fn repack(
+        words: &[u16; 64],
+        edit: impl FnOnce(&mut PersistedPatch, &mut [i32; NUM_CC_PARAMS]),
+    ) -> [u16; 64] {
         let mut patch = PersistedPatch::default();
         patch.unpack_from_words(words);
         let (mut cc, extra) = extract_ccs_from_words(words);
@@ -703,8 +726,9 @@ mod tests {
     #[allow(clippy::cast_possible_truncation)]
     fn repacking_an_unedited_patch_keeps_every_bit() {
         for seed in 0..500u16 {
-            let words: [u16; 64] =
-                std::array::from_fn(|i| (seed ^ (i as u16) << 7).wrapping_mul(0x9E37).rotate_left(5));
+            let words: [u16; 64] = std::array::from_fn(|i| {
+                (seed ^ (i as u16) << 7).wrapping_mul(0x9E37).rotate_left(5)
+            });
             assert_eq!(repack(&words, |_, _| {}), words, "seed {seed}");
         }
     }
@@ -757,9 +781,17 @@ mod tests {
 
         // Routing 1 switched on with destination 0, whose bits look like the encoder's "off".
         let routed = repack(&words, |p, _| p.routing_slots[0] = [1, 0, 1, 1]);
-        assert_eq!(routed[0x22] >> 8 & 0x38, 0x38, "destination must be written");
+        assert_eq!(
+            routed[0x22] >> 8 & 0x38,
+            0x38,
+            "destination must be written"
+        );
         assert_eq!(routed[0x24] & 1, 0, "routing must be on");
-        assert_eq!(routed[0x20] & 0xE000, 0x2000, "unmodeled latch bits must survive");
+        assert_eq!(
+            routed[0x20] & 0xE000,
+            0x2000,
+            "unmodeled latch bits must survive"
+        );
     }
 
     #[test]

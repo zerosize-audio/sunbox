@@ -37,9 +37,7 @@ impl EditorUi {
             ui,
             Rect::from_min_size(pos2(x0, 88.0), vec2(span, 60.0)),
             |ui| {
-                ui.add(
-                    Label::title("4-POLE MORPHABLE X-POLE VCF").style(Type::TITLE.sized(36.0)),
-                );
+                ui.add(Label::title("4-POLE MORPHABLE X-POLE VCF").style(Type::TITLE.sized(36.0)));
                 ui.add(Label::sub(
                     "DISCRETE ANALOG 4-POLE LP/HP MORPHING FILTER · INDEPENDENT POLE OFFSETS",
                 ));

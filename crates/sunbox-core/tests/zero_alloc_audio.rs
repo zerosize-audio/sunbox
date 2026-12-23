@@ -5,11 +5,11 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use sunbox_core::SunboxEngine;
 use sunbox_core::lfo::LfoCoProc;
 use sunbox_core::loader::{FirmwareImage, discover_local_firmware};
 use sunbox_core::vco::{SILENT_PAIR, SpmpKernel, SpmpVco};
 use sunbox_core::voice::{AnalogVoice, Feed, FilterBank};
-use sunbox_core::SunboxEngine;
 
 struct CountingAlloc;
 
@@ -49,7 +49,10 @@ fn audio_hot_path_performs_zero_heap_allocations() {
     let mut cards = std::array::from_fn(|v| AnalogVoice::new(v, 44_100.0));
     let mut filters = FilterBank::new(&cards);
     cards[0].write_mmio(2, 0xC000); // both gates
-    let feed = |_| Feed { rco: [0.1, -0.1], ..Feed::default() };
+    let feed = |_| Feed {
+        rco: [0.1, -0.1],
+        ..Feed::default()
+    };
     let mut lfo = LfoCoProc::new();
 
     ALLOCS.store(0, Ordering::SeqCst);
@@ -61,7 +64,15 @@ fn audio_hot_path_performs_zero_heap_allocations() {
         let pw = 0.2 + 0.6 * (f64::from(i) / 4_410.0);
         let mut mix = SILENT_PAIR;
         vco1.step_host(freq, pw, true, true, None, 1.0, &mut mix);
-        vco2.step_host(freq * 1.5, pw, true, true, Some(&vco1.sync_out), 1.0, &mut mix);
+        vco2.step_host(
+            freq * 1.5,
+            pw,
+            true,
+            true,
+            Some(&vco1.sync_out),
+            1.0,
+            &mut mix,
+        );
         let (first, second) = kernel.push_pair(&mix);
         acc += first + second;
         lfo.step_sample(1.0 / 44_100.0);

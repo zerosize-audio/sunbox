@@ -175,6 +175,9 @@ mod tests {
             out.push(l);
         }
         let rms = (out.iter().map(|&x| x * x).sum::<f32>() / out.len() as f32).sqrt();
-        assert!((rms - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.03, "rms={rms}");
+        assert!(
+            (rms - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.03,
+            "rms={rms}"
+        );
     }
 }

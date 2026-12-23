@@ -158,9 +158,7 @@ pub fn decode_wav(bytes: &[u8]) -> Result<DecodedWav, String> {
             let off = f * frame_bytes + c * bytes_per_sample;
             let s: f64 = match (is_float, bits_per_sample) {
                 (false, 8) => (f64::from(data[off]) - 128.0) / 128.0,
-                (false, 16) => {
-                    f64::from(i16::from_le_bytes([data[off], data[off + 1]])) / 32_768.0
-                }
+                (false, 16) => f64::from(i16::from_le_bytes([data[off], data[off + 1]])) / 32_768.0,
                 (false, 24) => {
                     let raw = (i32::from(data[off])
                         | (i32::from(data[off + 1]) << 8)
@@ -203,8 +201,7 @@ pub fn decode_wav(bytes: &[u8]) -> Result<DecodedWav, String> {
         mono.push((acc * inv_ch) as f32);
     }
 
-    let valid_loop = loop_points
-        .filter(|&(s, e)| s < frame_count && e <= frame_count && e > s);
+    let valid_loop = loop_points.filter(|&(s, e)| s < frame_count && e <= frame_count && e > s);
 
     Ok(DecodedWav {
         sample_rate,
@@ -225,7 +222,9 @@ pub fn build_wave_pages(
     start_slot: u8,
     use_loop_region: bool,
 ) -> BuiltWavePages {
-    let max_pages = WAVES_PER_BANK.saturating_sub(usize::from(start_slot)).max(1);
+    let max_pages = WAVES_PER_BANK
+        .saturating_sub(usize::from(start_slot))
+        .max(1);
 
     let (src_slice, loop_page_rel) = match mode {
         WaveImportMode::SingleCycle => {
@@ -239,9 +238,7 @@ pub fn build_wave_pages(
             }
         }
         WaveImportMode::MultiPagePcm => {
-            let lp = if use_loop_region
-                && let Some((ls, _)) = wav.loop_points
-            {
+            let lp = if use_loop_region && let Some((ls, _)) = wav.loop_points {
                 let ratio = 35_381.4 / f64::from(wav.sample_rate.max(8_000));
                 ((ls as f64 * ratio) / WAVE_LEN as f64).round() as usize
             } else {
@@ -255,7 +252,9 @@ pub fn build_wave_pages(
         WaveImportMode::SingleCycle => WAVE_LEN,
         WaveImportMode::MultiPagePcm => {
             let ratio = 35_381.4 / f64::from(wav.sample_rate.max(8_000));
-            let raw = (src_slice.len() as f64 * ratio).round().max(WAVE_LEN as f64) as usize;
+            let raw = (src_slice.len() as f64 * ratio)
+                .round()
+                .max(WAVE_LEN as f64) as usize;
             let pages = raw.div_ceil(WAVE_LEN).clamp(1, max_pages.min(64));
             pages * WAVE_LEN
         }
@@ -282,8 +281,7 @@ pub fn build_wave_pages(
         pages.push(page);
     }
 
-    let loop_start_page = (usize::from(start_slot) + loop_page_rel)
-        .min(WAVES_PER_BANK - 1) as u8;
+    let loop_start_page = (usize::from(start_slot) + loop_page_rel).min(WAVES_PER_BANK - 1) as u8;
     let kind_str = if wav.is_float { "FLOAT" } else { "PCM" };
     let loop_str = wav
         .loop_points
@@ -357,7 +355,14 @@ fn resample_windowed_sinc(src: &[f32], dst_len: usize) -> Vec<f32> {
 mod tests {
     use super::*;
 
-    fn make_wav(format: u16, ch: u16, sr: u32, bps: u16, data: &[u8], smpl: Option<(u32, u32)>) -> Vec<u8> {
+    fn make_wav(
+        format: u16,
+        ch: u16,
+        sr: u32,
+        bps: u16,
+        data: &[u8],
+        smpl: Option<(u32, u32)>,
+    ) -> Vec<u8> {
         let mut chunks = Vec::new();
         // fmt chunk
         let fmt_size: u32 = if format == 0xFFFE { 40 } else { 16 };

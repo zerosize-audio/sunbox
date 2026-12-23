@@ -2608,16 +2608,7 @@ impl GlScene {
                 gl.disable(glow::BLEND);
                 gl.enable(glow::POLYGON_OFFSET_FILL);
                 gl.polygon_offset(2.0, 2.5);
-                self.bind_solid(
-                    gl,
-                    &mv_model,
-                    &proj,
-                    0.0,
-                    pal.ground,
-                    1.0,
-                    pal.ground,
-                    0.0,
-                );
+                self.bind_solid(gl, &mv_model, &proj, 0.0, pal.ground, 1.0, pal.ground, 0.0);
                 gl.bind_vertex_array(Some(self.occluder.vao));
                 gl.draw_elements(
                     glow::TRIANGLES,

@@ -66,7 +66,10 @@ impl EditorUi {
                             nih_plug_egui::egui::Align::Center,
                         ),
                         |ui| {
-                            if ui.add(Button::new("OPEN ROM BUILDER").width(196.0)).clicked() {
+                            if ui
+                                .add(Button::new("OPEN ROM BUILDER").width(196.0))
+                                .clicked()
+                            {
                                 open_rom = true;
                             }
                         },

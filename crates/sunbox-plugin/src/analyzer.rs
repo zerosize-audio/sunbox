@@ -254,8 +254,12 @@ impl AnalyzerState {
 
         // 1. 4096-point Hann FFT on the latest 4096 samples
         self.fft_in.copy_from_slice(&self.mono[n - NFFT..n]);
-        self.fft
-            .power_spectrum(&self.fft_in, &mut self.fft_re, &mut self.fft_im, &mut self.power);
+        self.fft.power_spectrum(
+            &self.fft_in,
+            &mut self.fft_re,
+            &mut self.fft_im,
+            &mut self.power,
+        );
 
         let bin_hz = self.sample_rate / (NFFT as f32);
         let oct_lo_mul = 2.0_f32.powf(-1.0 / 7.0);
@@ -358,8 +362,10 @@ impl AnalyzerState {
         // Subtitle RMS (200 ms, smoothed 0.9 / 0.1) & stereo correlation (200 ms, smoothed 0.92 / 0.08)
         let win_200ms = ((self.sample_rate * 0.2).round() as usize).clamp(512, n);
         let rms_all = rms_db(&self.mono[n - win_200ms..n]);
-        let corr =
-            stereo_correlation(&self.snap_l[n - win_200ms..n], &self.snap_r[n - win_200ms..n]);
+        let corr = stereo_correlation(
+            &self.snap_l[n - win_200ms..n],
+            &self.snap_r[n - win_200ms..n],
+        );
         if !self.initialized {
             self.rms_disp = rms_all;
             self.corr = corr;
@@ -445,7 +451,10 @@ impl AnalyzerState {
         ui.scope_builder(
             UiBuilder::new().max_rect(Rect::from_min_size(pos2(x0, 78.0), vec2(220.0, 36.0))),
             |ui| {
-                if ui.add(Segment::new(&mut mode_idx, &["1/3-OCT", "FFT"])).changed() {
+                if ui
+                    .add(Segment::new(&mut mode_idx, &["1/3-OCT", "FFT"]))
+                    .changed()
+                {
                     self.mode = if mode_idx == 0 {
                         SpectrumMode::ThirdOct
                     } else {
@@ -461,7 +470,10 @@ impl AnalyzerState {
             InputChannel::Right => 2,
         };
         ui.scope_builder(
-            UiBuilder::new().max_rect(Rect::from_min_size(pos2(x0 + 232.0, 78.0), vec2(240.0, 36.0))),
+            UiBuilder::new().max_rect(Rect::from_min_size(
+                pos2(x0 + 232.0, 78.0),
+                vec2(240.0, 36.0),
+            )),
             |ui| {
                 if ui
                     .add(Segment::new(&mut ch_idx, &["L+R", "L", "R"]).caption("IN"))
@@ -483,7 +495,10 @@ impl AnalyzerState {
             format!("{sr_khz:.1}K")
         };
         ui.scope_builder(
-            UiBuilder::new().max_rect(Rect::from_min_size(pos2(x0 + 496.0, 82.0), vec2(140.0, 28.0))),
+            UiBuilder::new().max_rect(Rect::from_min_size(
+                pos2(x0 + 496.0, 82.0),
+                vec2(140.0, 28.0),
+            )),
             |ui| {
                 ui.add(Readout::new("SR", &sr_txt));
             },
@@ -556,7 +571,8 @@ impl AnalyzerState {
             );
         }
 
-        let fill_col = Color32::from_rgba_unmultiplied(skin.ink.r(), skin.ink.g(), skin.ink.b(), 20);
+        let fill_col =
+            Color32::from_rgba_unmultiplied(skin.ink.r(), skin.ink.g(), skin.ink.b(), 20);
         match self.mode {
             SpectrumMode::Fft => {
                 let mut pts = Vec::with_capacity(NPTS);
@@ -599,7 +615,10 @@ impl AnalyzerState {
                         StrokeKind::Inside,
                     );
                     p.line_segment([pos2(bx0, y), pos2(bx1, y)], Stroke::new(2.0_f32, skin.ink));
-                    p.line_segment([pos2(bx0, yh), pos2(bx1, yh)], Stroke::new(1.6_f32, skin.accent));
+                    p.line_segment(
+                        [pos2(bx0, yh), pos2(bx1, yh)],
+                        Stroke::new(1.6_f32, skin.accent),
+                    );
                 }
             }
         }
@@ -665,7 +684,10 @@ impl AnalyzerState {
                 Type::CAPTION,
                 skin.ink,
             );
-            p.line_segment([pos2(mx0, y), pos2(mx1, y)], Stroke::new(2.0_f32, skin.line()));
+            p.line_segment(
+                [pos2(mx0, y), pos2(mx1, y)],
+                Stroke::new(2.0_f32, skin.line()),
+            );
             let xl = meter_x(self.lv[c], mx0, mx1);
             if xl > mx0 + 1.0 {
                 p.line_segment([pos2(mx0, y), pos2(xl, y)], Stroke::new(4.5_f32, skin.ink));
@@ -695,7 +717,10 @@ impl AnalyzerState {
             (0.0, "0"),
         ] {
             let x = meter_x(db, mx0, mx1);
-            p.line_segment([pos2(x, 522.0), pos2(x, 528.0)], Stroke::new(1.0_f32, skin.ink_3()));
+            p.line_segment(
+                [pos2(x, 522.0), pos2(x, 528.0)],
+                Stroke::new(1.0_f32, skin.ink_3()),
+            );
             paint_tracked(
                 p,
                 pos2(x, 540.0),
@@ -821,7 +846,14 @@ impl AnalyzerState {
         let mut rx = x1 - 456.0;
         for (lab, val) in &cells {
             let lw = tracked_width(p, Type::SUBLABEL, lab);
-            paint_tracked(p, pos2(rx, fy), Align2::LEFT_CENTER, lab, Type::SUBLABEL, skin.ink_3());
+            paint_tracked(
+                p,
+                pos2(rx, fy),
+                Align2::LEFT_CENTER,
+                lab,
+                Type::SUBLABEL,
+                skin.ink_3(),
+            );
             paint_tracked(
                 p,
                 pos2(rx + lw + 12.0, fy),
@@ -939,8 +971,15 @@ mod tests {
             .dom_freq_idx
             .expect("1 kHz sine should produce a dominant frequency");
         let hz = st.f_at[dom];
-        assert!((hz - 1000.0).abs() < 40.0, "expected ~1000 Hz, got {hz:.1} Hz");
-        assert!(st.corr > 0.99, "identical L/R should have correlation ~+1.0, got {}", st.corr);
+        assert!(
+            (hz - 1000.0).abs() < 40.0,
+            "expected ~1000 Hz, got {hz:.1} Hz"
+        );
+        assert!(
+            st.corr > 0.99,
+            "identical L/R should have correlation ~+1.0, got {}",
+            st.corr
+        );
         assert!(
             st.lv[0] > -10.0 && st.lv[0] < -8.0,
             "0.5 amp sine RMS should be ~-9 dB, got {}",

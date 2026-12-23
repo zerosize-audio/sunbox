@@ -76,9 +76,7 @@ pub fn loop_range_label(range: i32) -> String {
 }
 
 /// MIDI Clock LFO Divider labels (`0xF0`, `0..=7`).
-pub const CLK_DIV_LABELS: [&str; 8] = [
-    "32TH", "16TH", "16T-3", "8TH", "8TH*", "4TH", "1/2", "1/1",
-];
+pub const CLK_DIV_LABELS: [&str; 8] = ["32TH", "16TH", "16T-3", "8TH", "8TH*", "4TH", "1/2", "1/1"];
 
 /// Voice Output Bus labels (`0xB6`: `0xFF` = MIX, `0..=7` = OUT 1..8; UI index `0..=8`).
 pub const OUTPUT_LABELS: [&str; 9] = [
@@ -175,8 +173,8 @@ pub struct SingleDeepParams {
     pub rco_sample_start: u8, // 0..=251
     pub rco_fm: u8,           // 0..=250
     pub rco_fine_loop: u8,    // 0..=255
-    pub rco1_loop_range: u8,   // wave-number bits the RCO runs through (0 = one wave)
-    pub rco2_loop_range: u8,   // wave-number bits the RCO runs through (0 = one wave)
+    pub rco1_loop_range: u8,  // wave-number bits the RCO runs through (0 = one wave)
+    pub rco2_loop_range: u8,  // wave-number bits the RCO runs through (0 = one wave)
     pub rco1_wave_full: u8,   // full 0..=251 wave index (extends CC 102's 0..=127)
     pub rco2_wave_full: u8,   // full 0..=251 wave index (extends CC 103's 0..=127)
     pub lfo1_fast: bool,      // 0xC0<4>
@@ -332,26 +330,38 @@ pub fn pack_single_words(
 
     // Words 0x0C..0x1F: lo = Envelope, Filter, VCA, Routing Amt, Keytrack
     let set_lo = |word: &mut u16, lo: u8| *word = (*word & 0xFF00) | u16::from(lo);
-    set_lo(&mut w[0x0C], cc8(5));  // E1DEC
+    set_lo(&mut w[0x0C], cc8(5)); // E1DEC
     set_lo(&mut w[0x0D], cc8(26)); // E1SUS
     set_lo(&mut w[0x0E], cc8(27)); // E1REL
     set_lo(&mut w[0x0F], cc8(28)); // E2ATT
     set_lo(&mut w[0x10], cc8(29)); // E2DEC
     set_lo(&mut w[0x11], cc8(30)); // E2SUS
-    set_lo(&mut w[0x12], cc8(6));  // E2REL
-    set_lo(&mut w[0x13], cc8(0));  // CUTOF
+    set_lo(&mut w[0x12], cc8(6)); // E2REL
+    set_lo(&mut w[0x13], cc8(0)); // CUTOF
     set_lo(&mut w[0x14], cc8(21)); // POLE1
     set_lo(&mut w[0x15], cc8(22)); // POLE2
     set_lo(&mut w[0x16], cc8(23)); // POLE3
     set_lo(&mut w[0x17], cc8(24)); // POLE4
-    set_lo(&mut w[0x18], cc8(3));  // FEAMT
-    set_lo(&mut w[0x19], cc8(1));  // RESON
+    set_lo(&mut w[0x18], cc8(3)); // FEAMT
+    set_lo(&mut w[0x19], cc8(1)); // RESON
     set_lo(&mut w[0x1A], cc8(31)); // VEAMT
-    set_lo(&mut w[0x1B], ((extra_cc[0].clamp(0, 127) as u8) << 1).min(254)); // R1AMT
-    set_lo(&mut w[0x1C], ((extra_cc[1].clamp(0, 127) as u8) << 1).min(254)); // R2AMT
-    set_lo(&mut w[0x1D], ((extra_cc[2].clamp(0, 127) as u8) << 1).min(254)); // R3AMT
+    set_lo(
+        &mut w[0x1B],
+        ((extra_cc[0].clamp(0, 127) as u8) << 1).min(254),
+    ); // R1AMT
+    set_lo(
+        &mut w[0x1C],
+        ((extra_cc[1].clamp(0, 127) as u8) << 1).min(254),
+    ); // R2AMT
+    set_lo(
+        &mut w[0x1D],
+        ((extra_cc[2].clamp(0, 127) as u8) << 1).min(254),
+    ); // R3AMT
     set_lo(&mut w[0x1E], cc8(25)); // KYTRC
-    set_lo(&mut w[0x1F], ((extra_cc[3].clamp(0, 127) as u8) << 1).min(254)); // R4AMT
+    set_lo(
+        &mut w[0x1F],
+        ((extra_cc[3].clamp(0, 127) as u8) << 1).min(254),
+    ); // R4AMT
 
     // Words 0x20..0x24: 10-byte voice digital latches (lo = even 0x42..0x4A, hi = odd 0x43..0x4B)
     let mut l = [0u8; 10];
@@ -410,10 +420,8 @@ pub fn pack_single_words(
     // 0x47 (l[5]): R1 Mod<2:0>, ~R1 Dest<5:3>, R2 Mod<1:0> in <7:6>
     l[5] = (md[0] & 7) | ((ds_inv[0] & 7) << 3) | ((md[1] & 3) << 6);
     // 0x48 (l[6]): R2 Mod<2> in <0>, ~R2 Dest<3:1>, R3 Mod<6:4>, ~R3 Dest<0> in <7>
-    l[6] = ((md[1] >> 2) & 1)
-        | ((ds_inv[1] & 7) << 1)
-        | ((md[2] & 7) << 4)
-        | ((ds_inv[2] & 1) << 7);
+    l[6] =
+        ((md[1] >> 2) & 1) | ((ds_inv[1] & 7) << 1) | ((md[2] & 7) << 4) | ((ds_inv[2] & 1) << 7);
     // 0x49 (l[7]): ~R3 Dest<2:1> in <1:0>, R4 Mod<4:2>, ~R4 Dest<7:5>
     l[7] = ((ds_inv[2] >> 1) & 3) | ((md[3] & 7) << 2) | ((ds_inv[3] & 7) << 5);
     // 0x4A (l[8]): R1..R4 Off <3:0>, <6:4> set as in Init Single, Noise Colour<7> (1=Pink, 0=White)
@@ -448,10 +456,8 @@ pub fn pack_single_words(
     w[0x26] = (u16::from(vco2_semi) << 8) | u16::from(cc8(17));
 
     // Words 0x27..0x28: RCO 1 & 2 Loop Range (hi) & Full Wave # (lo: 0..=251)
-    w[0x27] = (u16::from(deep.rco1_loop_range) << 8)
-        | u16::from(deep.rco1_wave_full.min(251));
-    w[0x28] = (u16::from(deep.rco2_loop_range) << 8)
-        | u16::from(deep.rco2_wave_full.min(251));
+    w[0x27] = (u16::from(deep.rco1_loop_range) << 8) | u16::from(deep.rco1_wave_full.min(251));
+    w[0x28] = (u16::from(deep.rco2_loop_range) << 8) | u16::from(deep.rco2_wave_full.min(251));
 
     // Word 0x29: hi = LFO2 Mode/Wave (0xC1), lo = LFO1 Mode/Wave (0xC0)
     // Verified against `0x5C98` & `0x51C5`: bit 4 = 0 is FAST, bit 4 = 1 is SLOW.

@@ -83,15 +83,14 @@ pub fn resolve_firmware_path(settings: &Settings) -> Option<PathBuf> {
 /// # Errors
 /// Returns a human-readable validation or I/O error message.
 pub fn import_os_file(src: &Path, dest_dir: &Path) -> Result<OsImportResult, String> {
-    let meta = fs::metadata(src)
-        .map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+    let meta = fs::metadata(src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
     if meta.len() > 16 * 1024 * 1024 {
         return Err("file exceeds 16 MB limit for a synth OS image".to_owned());
     }
 
     let bytes = fs::read(src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
-    let image = FirmwareImage::from_bytes(&bytes)
-        .map_err(|e| format!("invalid synth OS file: {e}"))?;
+    let image =
+        FirmwareImage::from_bytes(&bytes).map_err(|e| format!("invalid synth OS file: {e}"))?;
 
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("cannot create {}: {e}", dest_dir.display()))?;
@@ -190,7 +189,9 @@ fn dump_words(msg: &[u8]) -> Result<Vec<u16>, String> {
     }
     Ok(quads
         .iter()
-        .map(|&[lo_msb, lo, hi_msb, hi]| u16::from_le_bytes([(lo_msb << 7) | lo, (hi_msb << 7) | hi]))
+        .map(|&[lo_msb, lo, hi_msb, hi]| {
+            u16::from_le_bytes([(lo_msb << 7) | lo, (hi_msb << 7) | hi])
+        })
         .collect())
 }
 
@@ -272,7 +273,13 @@ impl PresetBank {
         let (singles, multis) = words.split_at(words.len().min(NUM_SINGLES * SINGLE_WORDS));
         Self {
             singles: singles.as_chunks().0.to_vec(),
-            multis: multis.as_chunks().0.iter().take(NUM_MULTIS).copied().collect(),
+            multis: multis
+                .as_chunks()
+                .0
+                .iter()
+                .take(NUM_MULTIS)
+                .copied()
+                .collect(),
         }
     }
 
@@ -394,7 +401,18 @@ pub fn decode_preset_file(bytes: &[u8]) -> Result<PresetFile, String> {
 /// Decodes a direct SRAM write (`F0 31 3E/3F 66 <ch> <addr_hi> <addr_lo> ... F7`) of one half of
 /// the edit buffer: `0x8300` (part 0) or `0x8400` (part 1).
 fn sram_patch_half(msg: &[u8]) -> Option<(usize, [u16; 32])> {
-    let &[0xF0, 0x31, 0x3E | 0x3F, 0x66, _, addr_hi, addr_lo, ref payload @ .., 0xF7] = msg else {
+    let &[
+        0xF0,
+        0x31,
+        0x3E | 0x3F,
+        0x66,
+        _,
+        addr_hi,
+        addr_lo,
+        ref payload @ ..,
+        0xF7,
+    ] = msg
+    else {
         return None;
     };
     let part = match (u16::from(addr_hi) << 7) | u16::from(addr_lo) {
@@ -480,7 +498,9 @@ mod tests {
 
     #[allow(clippy::cast_possible_truncation)]
     fn test_nvram(words: usize) -> Vec<u16> {
-        (0..words).map(|i| (i as u16).wrapping_mul(0x9E37)).collect()
+        (0..words)
+            .map(|i| (i as u16).wrapping_mul(0x9E37))
+            .collect()
     }
 
     fn wave_dump(bank: u8, words: &[u16]) -> Vec<u8> {
@@ -499,7 +519,10 @@ mod tests {
         };
         assert_eq!((bank.singles.len(), bank.multis.len()), (256, 128));
         assert_eq!(bank.singles[255], nvram[255 * 64..256 * 64]);
-        assert_eq!(bank.multis[127], nvram[0x4000 + 127 * 34..0x4000 + 128 * 34]);
+        assert_eq!(
+            bank.multis[127],
+            nvram[0x4000 + 127 * 34..0x4000 + 128 * 34]
+        );
 
         let dir = std::env::temp_dir().join(format!("sunbox-bank-{}", std::process::id()));
         let path = bank.save_to(&dir).unwrap();
@@ -510,7 +533,10 @@ mod tests {
     #[test]
     fn partial_bank_replaces_only_its_own_slots() {
         let old = PresetBank::from_words(&test_nvram(0x5100));
-        let new = PresetBank { singles: vec![[7; 64]; 3], multis: vec![] };
+        let new = PresetBank {
+            singles: vec![[7; 64]; 3],
+            multis: vec![],
+        };
         let merged = old.clone().overlaid_with(&new);
         assert_eq!(merged.singles[..3], new.singles);
         assert_eq!(merged.singles[3..], old.singles[3..]);
@@ -529,7 +555,11 @@ mod tests {
 
         let presets = smf(&[encode_preset_dump(&test_nvram(128))]);
         let mut rom = vec![0; FULL_ROM_BYTES];
-        assert!(overlay_waveset(&presets, &mut rom).unwrap_err().contains("PATCHES"));
+        assert!(
+            overlay_waveset(&presets, &mut rom)
+                .unwrap_err()
+                .contains("PATCHES")
+        );
         assert!(decode_preset_file(b"garbage").is_err());
     }
 

@@ -234,10 +234,7 @@ impl Pic17c44 {
     /// Enqueues MIDI bytes into the USART RX queue (delivered at 31,250 bps).
     pub fn enqueue_midi(&mut self, bytes: &[u8]) {
         self.midi_rx_queue.extend(bytes);
-        if !self.midi_rx_queue.is_empty()
-            && (self.rcsta & 0x90) == 0x90
-            && (self.pir & 0x01) == 0
-        {
+        if !self.midi_rx_queue.is_empty() && (self.rcsta & 0x90) == 0x90 && (self.pir & 0x01) == 0 {
             self.next_event_cycle = self
                 .next_event_cycle
                 .min(self.next_midi_rx_cycle.max(self.cycles));
@@ -472,7 +469,12 @@ impl Pic17c44 {
     /// Read-modify-write helper for instructions targeting `INDF0`/`INDF1` so `FSR` is only
     /// post-modified ONCE per instruction (exact PIC17C44 hardware behavior!).
     #[inline(always)]
-    fn rmw_reg(&mut self, f: u8, bus: &mut SunboxBus, op: impl FnOnce(&mut Self, u8) -> u8) -> bool {
+    fn rmw_reg(
+        &mut self,
+        f: u8,
+        bus: &mut SunboxBus,
+        op: impl FnOnce(&mut Self, u8) -> u8,
+    ) -> bool {
         if f >= 0x20 {
             let bank = usize::from((self.bsr >> 4) & 1);
             let idx = usize::from(f - 0x20);
@@ -829,10 +831,7 @@ impl Pic17c44 {
         }
 
         // 3. USART MIDI RX delivery cycle
-        if !self.midi_rx_queue.is_empty()
-            && (self.rcsta & 0x90) == 0x90
-            && (self.pir & 0x01) == 0
-        {
+        if !self.midi_rx_queue.is_empty() && (self.rcsta & 0x90) == 0x90 && (self.pir & 0x01) == 0 {
             next = next.min(self.next_midi_rx_cycle.max(self.synced_cycle));
         }
 
@@ -1122,9 +1121,14 @@ impl Pic17c44 {
                     let b = (w >> 8) & 7;
                     let mask = 1u8 << b;
                     let is_bcf = (w & 0x0800) != 0;
-                    let pc_mod = self.rmw_reg(lo8, bus, |_, cur| {
-                        if is_bcf { cur & !mask } else { cur | mask }
-                    });
+                    let pc_mod =
+                        self.rmw_reg(
+                            lo8,
+                            bus,
+                            |_, cur| {
+                                if is_bcf { cur & !mask } else { cur | mask }
+                            },
+                        );
                     if pc_mod {
                         cyc = 2;
                     }
@@ -1201,7 +1205,7 @@ impl Pic17c44 {
                 }
                 // Literal & control operations (0xB0..0xBF)
                 0xB => match hi8 {
-                    0xB0 => self.wreg = lo8,                                       // MOVLW
+                    0xB0 => self.wreg = lo8,                                      // MOVLW
                     0xB1 => self.wreg = self.update_add_flags(self.wreg, lo8, 0), // ADDLW
                     0xB2 => self.wreg = self.update_sub_flags(lo8, self.wreg, 0), // SUBLW (k - W)
                     0xB3 => {

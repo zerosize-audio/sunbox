@@ -52,8 +52,7 @@ pub fn data_dir() -> PathBuf {
 fn data_dir_named(app_name: &str) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        let home = std::env::var_os("HOME")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
         home.join("Library")
             .join("Application Support")
             .join("Zerosize Audio")
@@ -72,8 +71,7 @@ fn data_dir_named(app_name: &str) -> PathBuf {
         if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
             return PathBuf::from(xdg).join("Zerosize Audio").join(app_name);
         }
-        let home = std::env::var_os("HOME")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
         home.join(".local")
             .join("share")
             .join("Zerosize Audio")
@@ -108,15 +106,13 @@ pub fn load() -> Settings {
 /// # Errors
 /// Returns an I/O or serialization error string if writing fails.
 pub fn save_to(dir: &Path, settings: &Settings) -> Result<(), String> {
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("cannot serialize settings: {e}"))?;
     let path = dir.join("settings.json");
     let tmp = dir.join("settings.json.tmp");
     fs::write(&tmp, json).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &path)
-        .map_err(|e| format!("cannot commit {}: {e}", path.display()))
+    fs::rename(&tmp, &path).map_err(|e| format!("cannot commit {}: {e}", path.display()))
 }
 
 /// Saves `settings` to [`data_dir`].
@@ -147,10 +143,7 @@ mod tests {
 
     #[test]
     fn settings_roundtrip_and_defaults() {
-        let dir = std::env::temp_dir().join(format!(
-            "sunbox-settings-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("sunbox-settings-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
 
         let def = load_from(&dir);

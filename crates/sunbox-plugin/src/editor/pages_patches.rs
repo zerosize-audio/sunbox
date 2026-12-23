@@ -35,7 +35,8 @@ impl EditorUi {
             Rect::from_min_size(pos2(x0, 88.0), vec2(span, 60.0)),
             |ui| {
                 ui.add(Label::title("PATCHES & MULTI").style(Type::TITLE.sized(36.0)));
-                let hint = "256 SINGLE PRESETS (BANK A/B) · 128 MULTI PRESETS (8-PART) · LIVE SYSEX";
+                let hint =
+                    "256 SINGLE PRESETS (BANK A/B) · 128 MULTI PRESETS (8-PART) · LIVE SYSEX";
                 ui.add(match &self.notice {
                     Some((msg, true)) => Label::sub(msg).color(Skin::current(ui.ctx()).danger),
                     Some((msg, false)) => Label::sub(msg),
@@ -147,11 +148,7 @@ impl EditorUi {
                 words: Box::new(words),
             });
             self.notice = Some((
-                format!(
-                    "STORED '{}' TO SLOT {:03}",
-                    patch.name,
-                    u16::from(slot) + 1
-                ),
+                format!("STORED '{}' TO SLOT {:03}", patch.name, u16::from(slot) + 1),
                 false,
             ));
         }
@@ -270,11 +267,10 @@ impl EditorUi {
                     ),
                     vec2(cell_w, cell_h),
                 );
-                let resp = ui.interact(rect, ui.id().with(("patch_cell_256", prog)), Sense::click());
+                let resp =
+                    ui.interact(rect, ui.id().with(("patch_cell_256", prog)), Sense::click());
                 let active = cur == prog;
-                let slot_name = names
-                    .get(slot_idx)
-                    .map_or("Init Single", String::as_str);
+                let slot_name = names.get(slot_idx).map_or("Init Single", String::as_str);
                 let matches = needle.is_empty()
                     || slot_name.to_uppercase().contains(&needle)
                     || format!("{:03}", slot_idx + 1).contains(&needle);
@@ -321,7 +317,11 @@ impl EditorUi {
                     Align2::LEFT_CENTER,
                     &slot_name.to_uppercase(),
                     Type::SUBLABEL,
-                    if matches { skin.ink_2() } else { skin.ink_off() },
+                    if matches {
+                        skin.ink_2()
+                    } else {
+                        skin.ink_off()
+                    },
                 );
 
                 if resp.clicked() {
@@ -331,7 +331,13 @@ impl EditorUi {
         }
     }
 
-    fn draw_multi_editor(&mut self, ui: &mut Ui, x0: f32, x1: f32, mut patch: crate::params::PersistedPatch) {
+    fn draw_multi_editor(
+        &mut self,
+        ui: &mut Ui,
+        x0: f32,
+        x1: f32,
+        mut patch: crate::params::PersistedPatch,
+    ) {
         let span = x1 - x0;
         let skin = Skin::current(ui.ctx());
         let mut multi_changed = false;
@@ -540,7 +546,13 @@ impl EditorUi {
                         24,
                         0,
                         146.0,
-                        &|v| if v > 0 { format!("+{v} ST") } else { format!("{v} ST") },
+                        &|v| {
+                            if v > 0 {
+                                format!("+{v} ST")
+                            } else {
+                                format!("{v} ST")
+                            }
+                        },
                         ("multi-tr", i),
                     ) {
                         part.transpose = tr.clamp(-24, 24) as i8;

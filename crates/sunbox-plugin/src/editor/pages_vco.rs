@@ -66,7 +66,8 @@ impl EditorUi {
                     if ui.add(Capsule::new(&mut patch.vco1_saw, "SAW")).changed() {
                         patch.vco1_saw = true;
                         patch.vco1_pulse = false;
-                        self.shared.send(Control::ControlChange { cc: 88, value: 4 });
+                        self.shared
+                            .send(Control::ControlChange { cc: 88, value: 4 });
                         patch_changed = true;
                     }
                     if ui
@@ -75,7 +76,8 @@ impl EditorUi {
                     {
                         patch.vco1_saw = false;
                         patch.vco1_pulse = true;
-                        self.shared.send(Control::ControlChange { cc: 88, value: 5 });
+                        self.shared
+                            .send(Control::ControlChange { cc: 88, value: 5 });
                         patch_changed = true;
                     }
                     // VCO 1 Restart: 0x46<7>. The OS has no CC for it, so the patch is resent.
@@ -113,7 +115,8 @@ impl EditorUi {
                     if ui.add(Capsule::new(&mut patch.vco2_saw, "SAW")).changed() {
                         patch.vco2_saw = true;
                         patch.vco2_pulse = false;
-                        self.shared.send(Control::ControlChange { cc: 88, value: 6 });
+                        self.shared
+                            .send(Control::ControlChange { cc: 88, value: 6 });
                         patch_changed = true;
                     }
                     if ui
@@ -122,7 +125,8 @@ impl EditorUi {
                     {
                         patch.vco2_saw = false;
                         patch.vco2_pulse = true;
-                        self.shared.send(Control::ControlChange { cc: 88, value: 7 });
+                        self.shared
+                            .send(Control::ControlChange { cc: 88, value: 7 });
                         patch_changed = true;
                     }
                     // Hardware VCO 2 Hard Sync: 0x45<6> (CC 88 = 0 Off, 1 On).
@@ -199,10 +203,7 @@ impl EditorUi {
             |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 22.0;
-                    if ui
-                        .add(Capsule::new(&mut patch.glide_on, "GLIDE"))
-                        .changed()
-                    {
+                    if ui.add(Capsule::new(&mut patch.glide_on, "GLIDE")).changed() {
                         self.shared.send(Control::ControlChange {
                             cc: 65,
                             value: if patch.glide_on { 127 } else { 0 },

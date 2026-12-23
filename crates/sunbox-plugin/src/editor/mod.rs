@@ -31,9 +31,7 @@ use std::time::{Duration, Instant};
 
 use nih_plug::prelude::{Editor, IntParam, ParamSetter};
 use nih_plug_egui::create_egui_editor;
-use nih_plug_egui::egui::{
-    self, CornerRadius, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2,
-};
+use nih_plug_egui::egui::{self, CornerRadius, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use zerosize_ui::{
     AmountSlider, Button, Capsule, Field, Header, Icon, Knob, KnobSize, Label, Node, NodeLayout,
     NodeState, Readout, Segment, Skin, Step, Switch, TabBar, Type, body, entry, faceplate, metrics,
@@ -273,7 +271,13 @@ impl EditorUi {
         rco1_wave: u8,
         rco2_wave: u8,
     ) {
-        let key = (rco_bank & 7, rco1_wave, rco2_wave, self.rom_bank & 7, self.rom_wave);
+        let key = (
+            rco_bank & 7,
+            rco1_wave,
+            rco2_wave,
+            self.rom_bank & 7,
+            self.rom_wave,
+        );
         if key != self.last_wave_preview_key {
             self.last_wave_preview_key = key;
             self.shared.send(Control::RequestWavePreview {
@@ -558,7 +562,9 @@ impl EditorUi {
             Ok(dest) => {
                 let (singles, multis) = (bank.singles.len(), bank.multis.len());
                 self.notice = Some((
-                    format!("IMPORTED {singles} SINGLES, {multis} MULTIS · PICK ONE ON THE PATCHES PAGE"),
+                    format!(
+                        "IMPORTED {singles} SINGLES, {multis} MULTIS · PICK ONE ON THE PATCHES PAGE"
+                    ),
                     false,
                 ));
                 self.settings.preset_bank_path = Some(dest.clone());
@@ -596,10 +602,7 @@ impl EditorUi {
         patch.unpack_from_words(words);
         self.patch_name_buf.clone_from(&patch.name);
 
-        let extra_ccs = self
-            .params
-            .extra_cc_params()
-            .map(|(cc, p)| (cc, p.value()));
+        let extra_ccs = self.params.extra_cc_params().map(|(cc, p)| (cc, p.value()));
         *self
             .params
             .persisted_patch
@@ -624,7 +627,9 @@ impl EditorUi {
         stored: i32,
         size: KnobSize,
     ) {
-        self.set_param_knob_fmt(ui, setter, param, cc, label, slot, stored, size, false, None);
+        self.set_param_knob_fmt(
+            ui, setter, param, cc, label, slot, stored, size, false, None,
+        );
     }
 
     pub(super) fn set_param_knob_fmt(
@@ -930,7 +935,10 @@ impl EditorUi {
                         if ui.add(Button::new("PANIC")).clicked() {
                             panic_clicked = true;
                         }
-                        if ui.add(Capsule::new(&mut audition_val, "AUDITION")).changed() {
+                        if ui
+                            .add(Capsule::new(&mut audition_val, "AUDITION"))
+                            .changed()
+                        {
                             audition_toggled = true;
                         }
                         if ui.add(Button::new("INIT")).clicked() {
@@ -1016,7 +1024,10 @@ impl EditorUi {
                 if ui.add(Button::new("OPEN SETUP").width(160.0)).clicked() {
                     setup_clicked = true;
                 }
-                if ui.add(Button::new("OPEN DATA FOLDER").width(188.0)).clicked() {
+                if ui
+                    .add(Button::new("OPEN DATA FOLDER").width(188.0))
+                    .clicked()
+                {
                     os_files::open_folder_in_os(&settings::data_dir());
                 }
             });
@@ -1186,25 +1197,41 @@ impl EditorUi {
             (
                 "VCO 1",
                 vco1_det.as_str(),
-                if vco1_lv > 0 { NodeState::On } else { NodeState::Off },
+                if vco1_lv > 0 {
+                    NodeState::On
+                } else {
+                    NodeState::Off
+                },
                 1usize,
             ),
             (
                 "VCO 2",
                 vco2_det.as_str(),
-                if vco2_lv > 0 { NodeState::On } else { NodeState::Off },
+                if vco2_lv > 0 {
+                    NodeState::On
+                } else {
+                    NodeState::Off
+                },
                 1usize,
             ),
             (
                 "RCO 1",
                 rco1_det.as_str(),
-                if rco1_lv > 0 { NodeState::On } else { NodeState::Off },
+                if rco1_lv > 0 {
+                    NodeState::On
+                } else {
+                    NodeState::Off
+                },
                 2usize,
             ),
             (
                 "RCO 2",
                 rco2_det.as_str(),
-                if rco2_lv > 0 { NodeState::On } else { NodeState::Off },
+                if rco2_lv > 0 {
+                    NodeState::On
+                } else {
+                    NodeState::Off
+                },
                 2usize,
             ),
         ];
@@ -1493,7 +1520,13 @@ impl EditorUi {
                         16,
                         0,
                         104.0,
-                        &|v| if v == 0 { "OMNI".to_owned() } else { format!("CH {v}") },
+                        &|v| {
+                            if v == 0 {
+                                "OMNI".to_owned()
+                            } else {
+                                format!("CH {v}")
+                            }
+                        },
                         "setup-midi-ch",
                     ) {
                         self.settings.midi_channel = ch.clamp(0, 16) as u8;
@@ -1538,7 +1571,11 @@ impl EditorUi {
                     let mut scale_idx = SCALE_PRESETS
                         .iter()
                         .enumerate()
-                        .min_by(|a, b| (a.1.1 - cur_zoom).abs().total_cmp(&(b.1.1 - cur_zoom).abs()))
+                        .min_by(|a, b| {
+                            (a.1.1 - cur_zoom)
+                                .abs()
+                                .total_cmp(&(b.1.1 - cur_zoom).abs())
+                        })
                         .map_or(1, |(i, _)| i);
                     if ui
                         .add(Switch::new(&mut scale_idx, &SCALE_LABELS).size(340.0, 30.0))
@@ -1612,8 +1649,8 @@ pub fn create(params: Arc<SunboxParams>, shared: Arc<Shared>) -> Option<Box<dyn 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nih_plug_egui::next_repaint;
     use nih_plug::prelude::GuiContext;
+    use nih_plug_egui::next_repaint;
 
     struct DummyGuiContext;
     impl GuiContext for DummyGuiContext {
@@ -1710,7 +1747,10 @@ mod tests {
                 ..egui::RawInput::default()
             };
             let out = ctx.run(raw, |c| ui_state.draw(c, &setter));
-            assert!(!out.shapes.is_empty(), "routing subview {sub} emitted no shapes");
+            assert!(
+                !out.shapes.is_empty(),
+                "routing subview {sub} emitted no shapes"
+            );
         }
 
         // Patches Multi mode
@@ -1725,6 +1765,9 @@ mod tests {
             ..egui::RawInput::default()
         };
         let out = ctx.run(raw, |c| ui_state.draw(c, &setter));
-        assert!(!out.shapes.is_empty(), "patches multi mode emitted no shapes");
+        assert!(
+            !out.shapes.is_empty(),
+            "patches multi mode emitted no shapes"
+        );
     }
 }

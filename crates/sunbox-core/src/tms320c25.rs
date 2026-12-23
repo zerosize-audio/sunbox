@@ -1051,7 +1051,10 @@ impl Tms320c25 {
             return;
         }
         let op = self.read_prog(self.pc);
-        let ins = decode_word(&self.prog_ram, usize::from(self.pc & (DSP_SRAM_WORDS as u16 - 1)));
+        let ins = decode_word(
+            &self.prog_ram,
+            usize::from(self.pc & (DSP_SRAM_WORDS as u16 - 1)),
+        );
         self.pc = self.pc.wrapping_add(1);
         self.instr_count = self.instr_count.wrapping_add(1);
 
@@ -1098,13 +1101,17 @@ impl Tms320c25 {
             }
             OpTag::Adds => {
                 let ea = self.resolve_ea(op);
-                let (res, c) = self.acc.overflowing_add(u32::from(self.read_data(ea, wave_flash)));
+                let (res, c) = self
+                    .acc
+                    .overflowing_add(u32::from(self.read_data(ea, wave_flash)));
                 self.acc = res;
                 self.carry = c;
             }
             OpTag::Subs => {
                 let ea = self.resolve_ea(op);
-                let (res, b) = self.acc.overflowing_sub(u32::from(self.read_data(ea, wave_flash)));
+                let (res, b) = self
+                    .acc
+                    .overflowing_sub(u32::from(self.read_data(ea, wave_flash)));
                 self.acc = res;
                 self.carry = !b;
             }
@@ -1201,13 +1208,17 @@ impl Tms320c25 {
             }
             OpTag::Adlk => {
                 self.pc = self.pc.wrapping_add(1);
-                let (res, c) = self.acc.overflowing_add(self.extend_shift(ins.imm16, ins.arg));
+                let (res, c) = self
+                    .acc
+                    .overflowing_add(self.extend_shift(ins.imm16, ins.arg));
                 self.acc = res;
                 self.carry = c;
             }
             OpTag::Sblk => {
                 self.pc = self.pc.wrapping_add(1);
-                let (res, b) = self.acc.overflowing_sub(self.extend_shift(ins.imm16, ins.arg));
+                let (res, b) = self
+                    .acc
+                    .overflowing_sub(self.extend_shift(ins.imm16, ins.arg));
                 self.acc = res;
                 self.carry = !b;
             }
