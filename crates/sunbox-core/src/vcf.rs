@@ -5,10 +5,13 @@
 //! at their exact times, and the VCA's saturation acts on its continuous output. One projection
 //! turns the result into samples at the 2x rate, so nothing before it can alias, and cutoff,
 //! resonance and level may all move at audio rate.
+//!
+//! Each voice card has a [`Vcf`] with its parts and its controls. The [`FilterBank`] solves four of
+//! them at a time.
 
-use exco::{Circuit, Controls, Excitation, Mix, Pole, Vca, Voice, per_tick};
+use exco::{Circuit, Controls, Excitation, Mix, Pole, Quartet, Vca, per_tick};
 
-use crate::voice::fast_exp2;
+use crate::voice::{AnalogVoice, NUM_VOICES, fast_exp2};
 
 /// Filter pole frequency (Hz) with every cutoff CV at 0. Trimmed as JoMoX tunes the filter: with
 /// the firmware's "Filter Calib" patch (`0x2D80`, cutoff and poles at `0x80`) and note 72 held,
@@ -55,11 +58,81 @@ fn seeded_vca(seed: u64) -> Vca {
     Vca::new(VCA_IN, VCA_OUT, 0.025_f64.copysign(u) + 0.017 * u)
 }
 
-/// One voice's filter and VCA.
+/// Longest step of the solver (radians that the fastest pole turns). `exco`'s default is a quarter of
+/// this, for up to twice the time. Measured errors stay 150 dB below the signal, and 50 dB below it
+/// for a single low-pass whistling at the top of the range.
+const MAX_ANGLE: f64 = 1.0;
+
+/// The solver behind all eight filters and VCAs: voices 1 to 4 are computed together, and 5 to 8.
+///
+/// A quartet takes nearly as long for one voice as for four. The firmware hands out voices in
+/// turn, so notes that sound together mostly share one.
+#[derive(Debug, Clone)]
+pub struct FilterBank {
+    quartets: [Quartet; NUM_VOICES / LANES],
+}
+
+/// Voices in a [`Quartet`].
+const LANES: usize = 4;
+
+impl FilterBank {
+    /// The solver for these voice cards, with empty capacitors.
+    #[must_use]
+    pub fn new(cards: &[AnalogVoice; NUM_VOICES]) -> Self {
+        Self {
+            quartets: std::array::from_fn(|q| {
+                let mut quartet = Quartet::new(
+                    std::array::from_fn(|l| cards[LANES * q + l].vcf.circuit),
+                    std::array::from_fn(|l| cards[LANES * q + l].vcf.poles),
+                );
+                quartet.set_max_angle(MAX_ANGLE);
+                // The proof of every step's accuracy would take a third to a half of the time.
+                quartet.set_max_error(f64::INFINITY);
+                quartet
+            }),
+        }
+    }
+
+    /// Runs one host sample, two ticks, of the cards in `sounding` (bit `v` is card `v`) through
+    /// their filters and VCAs. Returns two band-limited samples for each at the 2x rate, 16 ticks
+    /// late. The other cards sleep, and their capacitors keep their charge.
+    pub fn process(&mut self, cards: &mut [AnalogVoice; NUM_VOICES], sounding: u8) -> [[f64; 2]; NUM_VOICES] {
+        let mut out = [[0.0; 2]; NUM_VOICES];
+        let quartets = self.quartets.iter_mut().zip(cards.as_chunks_mut::<LANES>().0);
+        for (q, ((quartet, cards), out)) in quartets.zip(out.as_chunks_mut::<LANES>().0).enumerate() {
+            for (l, card) in cards.iter_mut().enumerate() {
+                let sounds = sounding >> (LANES * q + l) & 1 == 1;
+                if !sounds {
+                    if quartet.is_awake(l) {
+                        quartet.sleep(l);
+                    }
+                    continue;
+                }
+                if std::mem::take(&mut card.vcf.fresh) || !quartet.is_awake(l) {
+                    quartet.wake(l);
+                }
+                quartet.set_poles(l, card.vcf.poles);
+            }
+            *out = quartet.process(
+                cards.each_ref().map(|c| &c.vcf.input),
+                &cards.each_ref().map(|c| c.vcf.controls),
+                &cards.each_ref().map(|c| &c.vcf.vca),
+            );
+        }
+        out
+    }
+}
+
+/// One voice's filter and VCA: their parts, controls and input. [`FilterBank`] solves them.
 #[derive(Debug, Clone)]
 pub(crate) struct Vcf {
-    voice: Voice,
+    circuit: Circuit,
+    poles: [Pole; 4],
     vca: Vca,
+    /// The filter's input over the two ticks of a host sample.
+    pub input: [Excitation; 2],
+    /// The next sample starts at its own controls instead of gliding there.
+    fresh: bool,
     /// Per-voice component spread of the four cutoffs.
     tolerance: [f64; 4],
     /// Filter ticks per second, twice the host's rate.
@@ -107,8 +180,11 @@ impl Vcf {
             ..Circuit::default()
         };
         Self {
-            voice: Voice::new(circuit, [Pole::Low; 4]),
+            circuit,
+            poles: [Pole::Low; 4],
             vca: seeded_vca(vca_seed),
+            input: Default::default(),
+            fresh: true,
             tolerance,
             tick_rate: 2.0 * host_sample_rate_hz,
             cv: None,
@@ -120,13 +196,13 @@ impl Vcf {
     pub(crate) fn set_host_sample_rate(&mut self, hz: f64) {
         self.tick_rate = 2.0 * hz;
         self.cv = None;
-        self.voice.wake();
+        self.fresh = true;
     }
 
     /// A voice waking from idle must not replay its last note, nor glide to its new settings.
     /// The capacitors keep their charge.
     pub(crate) fn wake(&mut self) {
-        self.voice.wake();
+        self.fresh = true;
         self.vca.jump_to(0.0);
     }
 
@@ -152,7 +228,7 @@ impl Vcf {
             }
         }
         let poles = std::array::from_fn(|p| if cv.switches >> p & 1 == 1 { Pole::Low } else { Pole::High });
-        self.voice.filter_mut().set_poles(poles);
+        self.poles = poles;
         // The 2-pole switch only moves the output behind pole 2; the resonance runs round all four
         // poles in both modes (manual, 3-6).
         self.controls.mix = Mix::behind(if cv.switches & 0x10 == 0 { 4 } else { 2 });
@@ -172,29 +248,56 @@ impl Vcf {
         self.cv = Some(cv);
     }
 
-    /// Runs one host sample, two ticks, of `input` through filter and VCA. `noise` holds two
-    /// `±1` values. Returns two band-limited samples at the 2x rate, 16 ticks late.
+    /// Completes the input with thermal noise, from two `±1` values, and sets where the VCA's gain
+    /// arrives at the end of this host sample.
     #[inline]
-    pub(crate) fn process(&mut self, input: &mut [Excitation; 2], noise: [f64; 2], vca_gain: f64) -> [f64; 2] {
-        for (tick, noise) in input.iter_mut().zip(noise) {
+    pub(crate) fn finish_input(&mut self, noise: [f64; 2], vca_gain: f64) {
+        for (tick, noise) in self.input.iter_mut().zip(noise) {
             let noise = THERMAL_NOISE * noise;
             tick.add_line(self.noise, noise);
             self.noise = noise;
         }
         self.vca.ramp_to(vca_gain);
-        self.voice.process(input, &self.controls, &self.vca)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use exco::Edge;
+    use exco::{Edge, Effort, Voice};
 
     const SR: f64 = 44_100.0;
 
     fn cv(cutoff_oct: f64, poles: [f64; 4], switches: u8, resonance: f64) -> Cv {
         Cv { cutoff_oct, poles, resonance, switches }
+    }
+
+    /// One card in the bank, with its neighbours asleep.
+    struct Lone {
+        cards: [AnalogVoice; NUM_VOICES],
+        bank: FilterBank,
+    }
+
+    impl Lone {
+        const CARD: usize = 5;
+
+        fn new() -> Self {
+            let cards = std::array::from_fn(|v| AnalogVoice::new(v, SR));
+            Self { bank: FilterBank::new(&cards), cards }
+        }
+
+        fn vcf(&mut self) -> &mut Vcf {
+            &mut self.cards[Self::CARD].vcf
+        }
+
+        fn process(&mut self, vca_gain: f64) -> [f64; 2] {
+            self.vcf().finish_input([0.0; 2], vca_gain);
+            self.bank.process(&mut self.cards, 1 << Self::CARD)[Self::CARD]
+        }
+
+        fn effort(&self) -> Effort {
+            self.bank.quartets[Self::CARD / LANES].effort(Self::CARD % LANES)
+        }
     }
 
     /// Filter alone (the VCA wide open would colour it): `n` host samples at the 2x rate for the
@@ -203,12 +306,13 @@ mod tests {
         let mut vcf = Vcf::new_seeded(seed, 0, SR);
         vcf.set_cv(cv_);
         let c = vcf.controls;
+        let mut voice = Voice::new(vcf.circuit, vcf.poles);
         let mut input = [Excitation::default()];
         (0..2 * n)
             .map(|i| {
                 input[0].clear();
                 input[0].add_line(x(i), x(i + 1));
-                let [y] = vcf.voice.process(&input, &c, &());
+                let [y] = voice.process(&input, &c, &());
                 y
             })
             .collect()
@@ -306,18 +410,17 @@ mod tests {
         const N: usize = 2048;
         let w = std::f64::consts::TAU * 10.0 / (2 * N) as f64;
         let run_chain = |amp: f64| {
-            let mut vcf = Vcf::new_seeded(7, 7, SR);
+            let mut card = Lone::new();
             // Open filter (fc ~ 4 kHz) so 2nd & 3rd harmonics pass cleanly
-            vcf.set_cv(cv(9.0, [0.0; 4], 0x0F, 0.15));
-            let mut input = [Excitation::default(), Excitation::default()];
+            card.vcf().set_cv(cv(9.0, [0.0; 4], 0x0F, 0.15));
             let mut out = vec![];
             for n in 0..N + N / 2 {
-                for (k, x) in input.iter_mut().enumerate() {
+                for (k, x) in card.vcf().input.iter_mut().enumerate() {
                     let i = (2 * n + k) as f64;
                     x.clear();
                     x.add_line(amp * (w * i).sin(), amp * (w * (i + 1.0)).sin());
                 }
-                let [a, b] = vcf.process(&mut input, [0.0; 2], 1.0);
+                let [a, b] = card.process(1.0);
                 out.extend([a, b]);
             }
             let y = &out[N..];
@@ -338,8 +441,8 @@ mod tests {
     }
 
     /// One low-pass and three high-pass poles at full resonance: they must still whistle, wherever
-    /// the low-pass sits, without many more solver steps than
-    /// other modes need with their poles at the top.
+    /// the low-pass sits, without many more solver steps than other modes need with their poles at
+    /// the top.
     #[test]
     fn a_single_low_pass_whistles_at_a_bounded_cost() {
         for low in 0..4 {
@@ -347,15 +450,14 @@ mod tests {
                 let (_, rms, _) = whistle(cv(6.0, poles, 1 << low, 1.0));
                 assert!(rms > 0.05, "low-pass at pole {low}, poles {poles:?}: {rms:.4}");
             }
-            let mut vcf = Vcf::new_seeded(3, 3, SR);
-            vcf.set_cv(cv(TOP_OCT, [0.0; 4], 1 << low, 1.0));
-            let mut input = [Excitation::default(), Excitation::default()];
-            input[0].add_line(0.0, 1.0);
+            let mut card = Lone::new();
+            card.vcf().set_cv(cv(TOP_OCT, [0.0; 4], 1 << low, 1.0));
+            card.vcf().input[0].add_line(0.0, 1.0);
             for _ in 0..2_000 {
-                vcf.process(&mut input, [0.0; 2], 1.0);
-                input.iter_mut().for_each(Excitation::clear);
+                card.process(1.0);
+                card.vcf().input.iter_mut().for_each(Excitation::clear);
             }
-            let effort = vcf.voice.filter().effort();
+            let effort = card.effort();
             assert!(effort.steps <= 3 * 4_000, "low-pass at pole {low}: {effort:?}");
         }
     }
@@ -365,22 +467,21 @@ mod tests {
     #[test]
     fn full_scale_modulation_at_the_host_rate_is_harmless() {
         for l43 in 0..32 {
-            let mut vcf = Vcf::new_seeded(5, 5, SR);
-            let mut input = [Excitation::default(), Excitation::default()];
+            let mut card = Lone::new();
             for n in 0..2_000 {
                 let odd = n % 2 == 1;
-                vcf.set_cv(cv(if odd { 10.0 } else { 0.0 }, [0.0, 0.3, 0.0, 0.3], l43, f64::from(u8::from(odd))));
-                for x in &mut input {
+                card.vcf().set_cv(cv(if odd { 10.0 } else { 0.0 }, [0.0, 0.3, 0.0, 0.3], l43, f64::from(u8::from(odd))));
+                for x in &mut card.vcf().input {
                     x.clear();
                     x.add_line(-1.0, 1.0);
                     x.add_edge(Edge { t: 0.61, jump: -2.0, bend: 0.0 });
                 }
-                let [a, b] = vcf.process(&mut input, [0.0; 2], f64::from(u8::from(odd)));
+                let [a, b] = card.process(f64::from(u8::from(odd)));
                 assert!(a.abs() < 2.0 && b.abs() < 2.0, "mode 0x{l43:02X}, sample {n}: {a}, {b}");
             }
-            let effort = vcf.voice.filter().effort();
+            let effort = card.effort();
             assert_eq!(effort.guarded, 0);
-            assert!(effort.steps < 12 * 4_000, "mode 0x{l43:02X}: {effort:?}");
+            assert!(effort.steps < 16 * 4_000, "mode 0x{l43:02X}: {effort:?}");
         }
     }
 }

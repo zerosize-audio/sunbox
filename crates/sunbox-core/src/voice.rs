@@ -13,8 +13,7 @@
 
 use std::sync::OnceLock;
 
-use exco::Excitation;
-
+pub use crate::vcf::FilterBank;
 use crate::vcf::{Cv, Vcf};
 use crate::vco::{SILENT_PAIR, SpmpVco};
 
@@ -463,10 +462,8 @@ pub struct AnalogVoice {
     env1: AnalogEnvelope,
     /// Analog RC Envelope 2 (VCA / Routing).
     env2: AnalogEnvelope,
-    /// X-Pole VCF and VCA in continuous time.
-    vcf: Vcf,
-    /// The filter's input over the two ticks of a host sample.
-    vcf_in: [Excitation; 2],
+    /// X-Pole VCF and VCA, solved by the [`FilterBank`].
+    pub(crate) vcf: Vcf,
     /// Single voice-level 2× -> 1× elliptic polyphase half-band decimator (`-92.5 dB`).
     decim: PolyphaseHalfBandDecimator,
     /// Deterministic white noise generator (also provides `-105 dB` VCF thermal noise seed).
@@ -524,7 +521,6 @@ impl AnalogVoice {
             env1: AnalogEnvelope::default(),
             env2: AnalogEnvelope::default(),
             vcf: Vcf::new_seeded(base_seed ^ 3, base_seed ^ 4, sr),
-            vcf_in: [Excitation::default(), Excitation::default()],
             decim: PolyphaseHalfBandDecimator::default(),
             noise_rng: base_seed ^ 0x9E37_79B9_7F4A_7C15,
             pink: PinkFilter::new(2.0 * sr),
@@ -870,17 +866,47 @@ impl AnalogVoice {
         next
     }
 
-    /// Renders one stereo `(left, right)` host audio sample for this analog voice card.
+    /// Renders one stereo `(left, right)` host sample of the cards in the bitmask `active`. A card
+    /// that has gone quiet for good is taken out of it.
+    ///
+    /// `feed` gives what the rest of the synth sends to a card. The cards' filters run together, after
+    /// everything that a card can hear of its neighbour.
+    #[inline]
+    pub fn step_all(
+        cards: &mut [Self; NUM_VOICES],
+        filters: &mut FilterBank,
+        active: &mut u8,
+        feed: impl Fn(usize) -> Feed,
+    ) -> (f64, f64) {
+        let mut sounding = 0;
+        for v in 0..NUM_VOICES {
+            if *active >> v & 1 == 0 {
+                continue;
+            }
+            let prev_saws = Self::previous_voice_saws(cards, v);
+            sounding |= u8::from(cards[v].drive_filter(feed(v), prev_saws)) << v;
+            if cards[v].is_fully_idle() {
+                *active &= !(1 << v);
+            }
+        }
+        let amped = filters.process(cards, sounding);
+        let mut sum = (0.0, 0.0);
+        for (v, (card, amped)) in cards.iter_mut().zip(amped).enumerate() {
+            if sounding >> v & 1 == 1 {
+                let (left, right) = card.pan_out(amped);
+                sum.0 += left;
+                sum.1 += right;
+            }
+        }
+        sum
+    }
+
+    /// Runs everything in front of the filter for one host sample, and leaves the filter's input and
+    /// controls in `self.vcf`. Returns whether the card can be heard.
     /// `prev_saws` comes from [`Self::previous_voice_saws`].
     #[inline]
-    pub fn step_sample(
-        &mut self,
-        rco1: f64,
-        rco2: f64,
-        lfo1: f64,
-        lfo2: f64,
-        prev_saws: [f64; 2],
-    ) -> (f64, f64) {
+    fn drive_filter(&mut self, feed: Feed, prev_saws: [f64; 2]) -> bool {
+        let Feed { rco: [rco1, rco2], lfo } = feed;
         // 1. Update Analog RC Envelopes 1 & 2 from firmware gate bits (`0x44<6:7>`).
         let env1_gate = (self.latch[2] & 0x40) != 0;
         let env2_gate = (self.latch[2] & 0x80) != 0;
@@ -904,7 +930,7 @@ impl AnalogVoice {
             && !self.routing_opens_vca(env1_contour, env2)
         {
             self.was_idle = true;
-            return (0.0, 0.0);
+            return false;
         }
 
         // On first active sample after idle, snap S&H smoothed CVs immediately so Note On attacks
@@ -965,7 +991,7 @@ impl AnalogVoice {
         let dest_mod = if r_all_off {
             [0.0f64; 8]
         } else {
-            self.eval_routing([rco1, rco2], [env1, env2], [lfo1, lfo2], prev_saws, 0.5 * (p0 + p1))
+            self.eval_routing([rco1, rco2], [env1, env2], lfo, prev_saws, 0.5 * (p0 + p1))
         };
 
         // 3. Drive CB-SPMP VCO 1 & VCO 2 from PIC17C44 CVs + Routing FM/PW/Sync!
@@ -1001,14 +1027,14 @@ impl AnalogVoice {
         }
         // 4. Voice Mixer on the filter's continuous input (calibrated OTA cell headroom: 1 osc ≈
         //    ±0.32 clean, 2 oscs ≈ ±0.64 warm, 4 oscs ≈ ±1.20 juicy analog saturation).
-        for x in &mut self.vcf_in {
+        for x in &mut self.vcf.input {
             x.clear();
         }
         self.vco1
-            .step_host(f1, pw1, vco1_saw, vco1_pulse, None, vc1_lv * 0.31, &mut self.vcf_in);
+            .step_host(f1, pw1, vco1_saw, vco1_pulse, None, vc1_lv * 0.31, &mut self.vcf.input);
         let leader = vco2_hard_sync.then_some(&self.vco1.sync_out);
         self.vco2
-            .step_host(f2, pw2, vco2_saw, vco2_pulse, leader, vc2_lv * 0.31, &mut self.vcf_in);
+            .step_host(f2, pw2, vco2_saw, vco2_pulse, leader, vc2_lv * 0.31, &mut self.vcf.input);
 
         let g_noi = noi_lv * 0.25;
         let (mix_n0, mix_n1) = if mix_pink { (p0, p1) } else { (n0, n1) };
@@ -1016,8 +1042,8 @@ impl AnalogVoice {
         let sampled = rco1 * rc1_lv * 0.28 + rco2 * rc2_lv * 0.28 + dest_mod[6] * ROUTING_VCF_IN;
         let (from, hiss) = self.prev_input.replace((sampled, hiss1)).unwrap_or((sampled, hiss0));
         let middle = 0.5 * (from + sampled);
-        self.vcf_in[0].add_line(from + hiss, middle + hiss0);
-        self.vcf_in[1].add_line(middle + hiss0, sampled + hiss1);
+        self.vcf.input[0].add_line(from + hiss, middle + hiss0);
+        self.vcf.input[1].add_line(middle + hiss0, sampled + hiss1);
 
         // 5. X-Pole VCF.
         self.vcf.set_cv(Cv {
@@ -1033,10 +1059,15 @@ impl AnalogVoice {
         // 6. VCA. Routed signals add to the fixed Envelope 2 path, as at every other destination.
         // The gain follows the square of Envelope 2, fitted to a recording of "Snarussel".
         let vca_gain = (env2 * env2 * ve_amt + dest_mod[7] * ROUTING_VCA).clamp(0.0, 1.5);
-        let [amped0, amped1] = self.vcf.process(&mut self.vcf_in, [n0, n1], vca_gain);
+        self.vcf.finish_input([n0, n1], vca_gain);
+        true
+    }
 
-        // 7. Single Voice-Level Polyphase Half-Band Decimator (`2× -> 1×`, `-92.5 dB`) & Smooth Pan.
-        let voice_sig = self.decim.decimate(amped0, amped1);
+    /// Takes the two samples behind the VCA to the host's rate (half-band decimator, `-92.5 dB`) and
+    /// pans them.
+    #[inline]
+    fn pan_out(&mut self, [older, newer]: [f64; 2]) -> (f64, f64) {
+        let voice_sig = self.decim.decimate(older, newer);
 
         let (left_target, right_target) = pan_lut()[usize::from(self.pan_cv)];
         if left_target.to_bits() != self.pan_l_s.to_bits() {
@@ -1045,6 +1076,15 @@ impl AnalogVoice {
         }
         (voice_sig * self.pan_l_s, voice_sig * self.pan_r_s)
     }
+}
+
+/// What the digital side of the synth sends to a voice card for one host sample.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Feed {
+    /// RCO 1 and 2.
+    pub rco: [f64; 2],
+    /// LFO 1 and 2.
+    pub lfo: [f64; 2],
 }
 
 /// White-to-pink (-3 dB/octave) noise shaper: three one-pole low-passes plus a direct path,
@@ -1103,7 +1143,7 @@ mod tests {
         let mut v = AnalogVoice::new(0, 44_100.0); // all CVs zero: fast attack, no sustain
         let run = |v: &mut AnalogVoice, n: usize| {
             (0..n).fold(0.0f64, |peak, _| {
-                v.step_sample(0.0, 0.0, 0.0, 0.0, [0.0; 2]);
+                v.drive_filter(Feed::default(), [0.0; 2]);
                 peak.max(v.last_env2)
             })
         };
@@ -1169,7 +1209,7 @@ mod tests {
                         if n == hold {
                             v.write_mmio(2, 0x0000);
                         }
-                        v.step_sample(0.0, 0.0, 0.0, 0.0, [0.0; 2]);
+                        v.drive_filter(Feed::default(), [0.0; 2]);
                         let level = if env == 1 { v.last_env1 } else { v.last_env2 };
                         let hz = 261.63 * (VCO_FM_OCT * level).exp2();
                         let high_byte = (4e6 / hz) as u32 >> 8;
@@ -1276,7 +1316,9 @@ mod tests {
     /// through element 1 to the destination and modifier in `latch` (`<5:3>` destination, stored
     /// inverted, so 0 is VCA AM; `<2:0>` modifier).
     fn held_level(cvs: &[(usize, f64)], latch: u8, gate: bool, lfo1: f64) -> f64 {
-        let mut v = AnalogVoice::new(0, 44_100.0);
+        let mut cards = std::array::from_fn(|v| AnalogVoice::new(v, 44_100.0));
+        let mut filters = FilterBank::new(&cards);
+        let v = &mut cards[0];
         for &(ch, value) in cvs {
             v.cv[ch] = (value * 8160.0) as u16;
             v.cv_f[ch] = value;
@@ -1288,7 +1330,8 @@ mod tests {
         v.write_mmio(2, if gate { 0xC000 } else { 0 });
         let mut sum = 0.0;
         for i in 0..22_050 {
-            let y = v.step_sample(0.0, 0.0, lfo1, 0.0, [0.0; 2]).0;
+            let feed = |_| Feed { lfo: [lfo1, 0.0], ..Feed::default() };
+            let (y, _) = AnalogVoice::step_all(&mut cards, &mut filters, &mut 1, feed);
             if i >= 11_025 {
                 sum += y * y;
             }

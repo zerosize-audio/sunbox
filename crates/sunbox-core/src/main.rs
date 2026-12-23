@@ -16,7 +16,7 @@ use std::time::Instant;
 use sunbox_core::loader::{FirmwareImage, discover_local_firmware};
 use sunbox_core::SunboxEngine;
 use sunbox_core::vco::{SILENT_PAIR, SpmpKernel, SpmpVco};
-use sunbox_core::voice::AnalogVoice;
+use sunbox_core::voice::{AnalogVoice, Feed};
 
 fn fnv1a_audio_hash(left: &[f32], right: &[f32]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -195,15 +195,12 @@ fn profile_subsystems(fw: &FirmwareImage, voices: usize) {
 
         let t3 = Instant::now();
         for _ in 0..512 {
-            for v in 0..8 {
-                let c1 = v * 2;
-                let rco1 = f64::from(eng.bus.dsp.dac_out[c1]);
-                let rco2 = f64::from(eng.bus.dsp.dac_out[c1 + 1]);
-                let (l1, l2) = eng.bus.lfo.voice_outputs(v);
-                let prev_saws = AnalogVoice::previous_voice_saws(&mut eng.bus.voices, v);
-                let (vl, vr) = eng.bus.voices[v].step_sample(rco1, rco2, l1, l2, prev_saws);
-                sink += vl + vr;
-            }
+            let bus = &mut eng.bus;
+            let (left, right) = AnalogVoice::step_all(&mut bus.voices, &mut bus.filters, &mut 0xFF, |v| Feed {
+                rco: [bus.dsp.dac_out[2 * v], bus.dsp.dac_out[2 * v + 1]].map(f64::from),
+                lfo: bus.lfo.voice_outputs(v).into(),
+            });
+            sink += left + right;
         }
         t_voices += t3.elapsed().as_secs_f64();
     }

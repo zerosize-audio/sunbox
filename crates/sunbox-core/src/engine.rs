@@ -12,7 +12,7 @@ use crate::bus::SunboxBus;
 use crate::loader::FirmwareImage;
 use crate::pic17c44::{PIC_FCYC_HZ, Pic17c44};
 use crate::tms320c25::RCO_NATIVE_RATE_HZ;
-use crate::voice::{AnalogVoice, TanhAdaa};
+use crate::voice::{AnalogVoice, Feed, FilterBank, TanhAdaa};
 
 /// Diagnostic report returned after booting unmodified synth OS firmware on emulated silicon.
 #[derive(Debug, Clone)]
@@ -337,6 +337,7 @@ impl SunboxEngine {
         for (i, v) in self.bus.voices.iter_mut().enumerate() {
             *v = AnalogVoice::new(i, self.sample_rate_hz);
         }
+        self.bus.filters = FilterBank::new(&self.bus.voices);
         self.bus.set_tuning_hz(self.master_tuning_hz);
         self.cpu.reset();
 
@@ -507,32 +508,15 @@ impl SunboxEngine {
             // 3. Advance 16-channel LFO co-processor.
             self.bus.lfo.step_sample(dt);
 
-            // 4. Sum active Discrete Analog Voice Cards via active_voice_mask bitmask.
-            let mut sum_l = 0.0f64;
-            let mut sum_r = 0.0f64;
-            let mut mask = self.bus.active_voice_mask;
-            while mask != 0 {
-                let v = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let c1 = v * 2;
-                let c2 = c1 + 1;
-                let rco1 = f64::from(
-                    self.bus.dsp.dac_prev[c1]
-                        + rco_frac * (self.bus.dsp.dac_out[c1] - self.bus.dsp.dac_prev[c1]),
-                );
-                let rco2 = f64::from(
-                    self.bus.dsp.dac_prev[c2]
-                        + rco_frac * (self.bus.dsp.dac_out[c2] - self.bus.dsp.dac_prev[c2]),
-                );
-                let (lfo1, lfo2) = self.bus.lfo.voice_outputs(v);
-                let prev_saws = AnalogVoice::previous_voice_saws(&mut self.bus.voices, v);
-                let (vl, vr) = self.bus.voices[v].step_sample(rco1, rco2, lfo1, lfo2, prev_saws);
-                sum_l += vl;
-                sum_r += vr;
-                if self.bus.voices[v].is_fully_idle() {
-                    self.bus.active_voice_mask &= !(1u8 << v);
-                }
-            }
+            // 4. Sum the active Discrete Analog Voice Cards.
+            let SunboxBus { voices, filters, active_voice_mask, dsp, lfo, .. } = &mut self.bus;
+            let rco = |c: usize| {
+                f64::from(dsp.dac_prev[c] + rco_frac * (dsp.dac_out[c] - dsp.dac_prev[c]))
+            };
+            let (sum_l, sum_r) = AnalogVoice::step_all(voices, filters, active_voice_mask, |v| Feed {
+                rco: [rco(2 * v), rco(2 * v + 1)],
+                lfo: lfo.voice_outputs(v).into(),
+            });
 
             // 5. Analog Master Output Stage (Smoothed Master Vol `0x8002` ch 8 + 5 Hz DC block + ADAA1 bus glue).
             let master_target = f64::from(self.bus.master_vol) * (1.0 / 255.0) * 0.56;

@@ -18,7 +18,7 @@ use crate::cc0_rom::WaveFlash;
 use crate::lfo::LfoCoProc;
 use crate::loader::FRAM_WORDS;
 use crate::tms320c25::{DSP_SRAM_WORDS, Tms320c25};
-use crate::voice::{AnalogVoice, NUM_VOICES};
+use crate::voice::{AnalogVoice, FilterBank, NUM_VOICES};
 
 const PANEL_BANNER: &[u8; 16] = b"SunSyn Panel 1.0";
 
@@ -144,6 +144,8 @@ pub struct SunboxBus {
     pub lfo: LfoCoProc,
     /// 8 Discrete Analog Voice Cards (each with 2× CB-SPMP VCOs).
     pub voices: [AnalogVoice; NUM_VOICES],
+    /// Solver of the voice cards' filters and VCAs.
+    pub filters: FilterBank,
     /// Bitmask of voices (`bit v = 1`) that are active (gated, releasing, or routing-enabled).
     pub active_voice_mask: u8,
     /// HD44780 2×24 character LCD.
@@ -179,13 +181,15 @@ impl SunboxBus {
     /// Creates a new hardware bus with CC0 1.0 Wave Flash and 8 analog voices at `sample_rate_hz`.
     #[must_use]
     pub fn new(sample_rate_hz: f64) -> Self {
+        let voices = std::array::from_fn(|i| AnalogVoice::new(i, sample_rate_hz));
         Self {
             fram: crate::boxed_words(0xFFFF),
             sram: crate::boxed_words(0x0000),
             dsp: Tms320c25::new(),
             wave_flash: WaveFlash::generate_cc0(),
             lfo: LfoCoProc::new(),
-            voices: std::array::from_fn(|i| AnalogVoice::new(i, sample_rate_hz)),
+            filters: FilterBank::new(&voices),
+            voices,
             active_voice_mask: 0,
             lcd: Hd44780Lcd::default(),
             bank_sel: 0x07,

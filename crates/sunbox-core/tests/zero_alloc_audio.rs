@@ -1,5 +1,5 @@
 //! Verifies ZERO heap allocations occur inside the audio render loop (`render_stereo`,
-//! `SpmpVco::step_host`, `AnalogVoice::step_sample`, `LfoCoProc::step_sample`, `Pic17c44`,
+//! `SpmpVco::step_host`, `AnalogVoice::step_all`, `LfoCoProc::step_sample`, `Pic17c44`,
 //! `Tms320c25`) — required for `nih_plug`'s `assert_process_allocs` safety check.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use sunbox_core::lfo::LfoCoProc;
 use sunbox_core::loader::{FirmwareImage, discover_local_firmware};
 use sunbox_core::vco::{SILENT_PAIR, SpmpKernel, SpmpVco};
-use sunbox_core::voice::AnalogVoice;
+use sunbox_core::voice::{AnalogVoice, Feed, FilterBank};
 use sunbox_core::SunboxEngine;
 
 struct CountingAlloc;
@@ -46,7 +46,10 @@ fn audio_hot_path_performs_zero_heap_allocations() {
     let mut vco1 = SpmpVco::new(44_100.0);
     let mut vco2 = SpmpVco::new(44_100.0);
     let mut kernel = SpmpKernel::default();
-    let mut voice = AnalogVoice::new(0, 44_100.0);
+    let mut cards = std::array::from_fn(|v| AnalogVoice::new(v, 44_100.0));
+    let mut filters = FilterBank::new(&cards);
+    cards[0].write_mmio(2, 0xC000); // both gates
+    let feed = |_| Feed { rco: [0.1, -0.1], ..Feed::default() };
     let mut lfo = LfoCoProc::new();
 
     ALLOCS.store(0, Ordering::SeqCst);
@@ -62,7 +65,7 @@ fn audio_hot_path_performs_zero_heap_allocations() {
         let (first, second) = kernel.push_pair(&mix);
         acc += first + second;
         lfo.step_sample(1.0 / 44_100.0);
-        let (left, right) = voice.step_sample(0.1, -0.1, 0.0, 0.0, [0.0; 2]);
+        let (left, right) = AnalogVoice::step_all(&mut cards, &mut filters, &mut 0xFF, feed);
         acc += left + right;
     }
     COUNTING.store(false, Ordering::SeqCst);
