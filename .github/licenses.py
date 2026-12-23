@@ -1,0 +1,37 @@
+"""Collects the licenses of everything that is built into the plugins."""
+
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+meta = json.loads(
+    subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"])
+)
+ours = set(meta["workspace_members"])
+NAME = re.compile(r"(licen[cs]e|copying|notice|ofl|copyright)", re.I)
+SKIP = {".rs", ".toml", ".py", ".json", ".html"}
+texts, bare = {}, []
+for package in sorted(meta["packages"], key=lambda p: (p["name"], p["version"])):
+    if package["id"] in ours:
+        continue
+    label = f"{package['name']} {package['version']} ({package['license'] or 'see below'})"
+    folder = pathlib.Path(package["manifest_path"]).parent
+    found = [f for f in sorted(folder.rglob("*")) if f.is_file() and NAME.search(f.name)]
+    found = [f for f in found if f.suffix not in SKIP]
+    # A package within a workspace may leave its license at the root.
+    if not found and folder.parent.parent.name not in ("src", "registry"):
+        found = [f for f in sorted(folder.parent.iterdir()) if f.is_file() and NAME.search(f.name)]
+    for file in found:
+        text = file.read_text("utf-8", "replace").strip()
+        texts.setdefault(text, []).append(label)
+    if not found:
+        bare.append(f"{label} {package['repository'] or ''}")
+
+line = "\n" + "=" * 78 + "\n"
+out = ["Sunbox is built with the packages below, under these licenses."]
+out += ["\n".join(dict.fromkeys(names)) + "\n\n" + text for text, names in texts.items()]
+out += ["These name their license, but come without its text:\n\n" + "\n".join(bare)]
+pathlib.Path(sys.argv[1]).write_text(line.join(out) + "\n", "utf-8")
+print(len(texts), "texts,", len(bare), "packages without one")

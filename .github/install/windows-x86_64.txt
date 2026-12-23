@@ -1,0 +1,17 @@
+SUNBOX FOR WINDOWS, 64 BIT
+
+1. Copy the folder sunbox.vst3 to C:\Program Files\Common Files\VST3 and
+   sunbox.clap to C:\Program Files\Common Files\CLAP. One of them is enough.
+2. Rescan plugins in your host.
+
+The plugins are not signed, so Windows may warn about the download.
+
+Then open Sunbox in your host. It needs JoMoX's free SunSyn OS 2.02 update, which
+is not included. The README says where to get it:
+https://github.com/zerosize-audio/sunbox#get-the-os
+
+LICENSES
+Sunbox's source is MIT or Apache-2.0: https://github.com/zerosize-audio/sunbox
+Both plugins contain VST3 bindings under the GPL, so as built files they are
+under the GPL 3 as a whole (GPL-3.0.txt). THIRD-PARTY.txt lists what else is
+built in.

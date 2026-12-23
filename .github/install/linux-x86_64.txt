@@ -1,0 +1,14 @@
+SUNBOX FOR LINUX, X86-64, GLIBC 2.35 OR NEWER
+
+1. Copy sunbox.vst3 to ~/.vst3 and sunbox.clap to ~/.clap. One of them is enough.
+2. Rescan plugins in your host.
+
+Then open Sunbox in your host. It needs JoMoX's free SunSyn OS 2.02 update, which
+is not included. The README says where to get it:
+https://github.com/zerosize-audio/sunbox#get-the-os
+
+LICENSES
+Sunbox's source is MIT or Apache-2.0: https://github.com/zerosize-audio/sunbox
+Both plugins contain VST3 bindings under the GPL, so as built files they are
+under the GPL 3 as a whole (GPL-3.0.txt). THIRD-PARTY.txt lists what else is
+built in.

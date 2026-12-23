@@ -1,0 +1,167 @@
+# Checks, tests and plugin builds for macOS (universal), Windows and Linux.
+#
+# On main, notes in docs/releases/<version>.md for the version in
+# crates/sunbox-plugin/Cargo.toml turn that build into a GitHub release, which also creates
+# the v<version> tag. Without notes, or once the tag exists, nothing is released.
+#
+# JoMoX's OS, presets and waves are never fetched here: tests that need them skip themselves.
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned: a new Rust brings new lints, and warnings are errors. Bump on purpose.
+  RUST: 1.97.1
+  LINUX_DEPS: >-
+    libgl-dev libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev
+    libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxkbcommon-x11-dev libwayland-dev
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: scripts/audit_clean_repo.sh .
+      - run: rustup toolchain install "$RUST" --profile minimal -c rustfmt -c clippy && rustup default "$RUST"
+      - run: cargo fmt -p sunbox-core -p sunbox-plugin -p xtask --check
+      - run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --release --locked -- -D warnings
+
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-universal, os: macos-latest, bundle: bundle-universal }
+          # Static C runtime, so that the plugins need no Visual C++ redistributable.
+          - { name: windows-x86_64, os: windows-latest, bundle: bundle, rustflags: -C target-feature=+crt-static }
+          # The older Ubuntu, so that the plugins load on more systems (glibc 2.35).
+          - { name: linux-x86_64, os: ubuntu-22.04, bundle: bundle }
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS libegl1 libgl1-mesa-dri
+
+      - run: rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
+      - if: runner.os == 'macOS'
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Test
+        run: cargo test --workspace --release --locked --no-fail-fast
+
+      # The Intel half of the universal build has its own SIMD code; Rosetta runs it here.
+      - name: Test (x86_64)
+        if: runner.os == 'macOS'
+        run: cargo test --workspace --release --locked --no-fail-fast --target x86_64-apple-darwin
+
+      - name: Bundle
+        run: cargo xtask ${{ matrix.bundle }} sunbox-plugin --release --locked
+
+      - name: Version, sign and verify
+        if: runner.os == 'macOS'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/sunbox-plugin/Cargo.toml)
+          for bundle in target/bundled/sunbox.{vst3,clap}; do
+            # The bundler writes 1.0.0 whatever the version is.
+            plutil -replace CFBundleShortVersionString -string "$version" "$bundle/Contents/Info.plist"
+            plutil -replace CFBundleVersion -string "$version" "$bundle/Contents/Info.plist"
+            codesign --force --sign - "$bundle"
+            codesign --verify --strict "$bundle"
+            lipo "$bundle/Contents/MacOS/sunbox" -verify_arch x86_64 arm64
+          done
+
+      - name: Load the plugins
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            for arch in arm64 x86_64; do
+              arch -$arch /usr/bin/python3 .github/load_bundles.py target/bundled
+            done
+          else
+            python3 .github/load_bundles.py target/bundled
+          fi
+
+      # The manager app (github.com/zerosize-audio/manager) finds a system by this file name.
+      - name: Pack
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/sunbox-plugin/Cargo.toml)
+          dir="Sunbox-$version-${{ matrix.name }}"
+          mkdir -p "dist/$dir"
+          cp -R target/bundled/sunbox.{vst3,clap} LICENSE-MIT LICENSE-APACHE "dist/$dir/"
+          cp ".github/install/${{ matrix.name }}.txt" "dist/$dir/INSTALL.txt"
+          curl -sSfL --retry 3 https://www.gnu.org/licenses/gpl-3.0.txt -o "dist/$dir/GPL-3.0.txt"
+          python3 .github/licenses.py "dist/$dir/THIRD-PARTY.txt"
+          cd dist
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            7z a "$dir.zip" "$dir" > /dev/null
+          else
+            zip -qry "$dir.zip" "$dir"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sunbox-${{ matrix.name }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: [check, build]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: plan
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/sunbox-plugin/Cargo.toml)
+          if [[ ! -f "docs/releases/$version.md" ]]; then
+            echo "No notes for $version in docs/releases: nothing to release"
+          elif [[ -n "$(git ls-remote --tags origin "refs/tags/v$version")" ]]; then
+            echo "v$version is already released"
+          else
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.plan.outputs.version
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - if: steps.plan.outputs.version
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          (cd dist && sha256sum -- *.zip | tee SHA256SUMS.txt)
+          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" \
+            --title "Sunbox $VERSION" --notes-file "docs/releases/$VERSION.md"
