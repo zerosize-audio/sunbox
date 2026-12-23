@@ -12,9 +12,19 @@ It isn't finished. The digital side runs the original code, but some analog sett
 
 I always wanted to own a SunSyn, but financially it was never an option for me. The synth has a lot of analog components, and I had no unit to measure, so I scaled the controls by ear rather than against a physical device.
 
-## Download
+## Install
 
-The [releases](https://github.com/zerosize-audio/sunbox/releases) have a zip for each system, with both plugins and an `INSTALL.txt`. Versions below 1.0 are pre-releases.
+The easiest way is the [Zerosize Audio manager](https://github.com/zerosize-audio/manager), which installs and updates Sunbox on macOS, Windows and Linux:
+
+1. Download the manager from its [latest release](https://github.com/zerosize-audio/manager/releases/latest) and open it. It isn't signed, so your system warns you the first time; the manager's [README](https://github.com/zerosize-audio/manager#install) explains how to get past that.
+2. Find Sunbox in the list and turn on **PRE-RELEASES** on its card. Versions below 1.0 are pre-releases, which the manager hides until you ask for them.
+3. Press **INSTALL**.
+
+The plugins go to your own plugin folders, so you don't need administrator rights, and the manager shows when an update is out.
+
+### By hand
+
+The [releases](https://github.com/zerosize-audio/sunbox/releases) have a zip for each system, with both plugins and an `INSTALL.txt`.
 
 | System | File | Put the plugins in |
 | --- | --- | --- |
