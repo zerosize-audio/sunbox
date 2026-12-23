@@ -14,15 +14,15 @@ I always wanted to own a SunSyn, but financially it was never an option for me. 
 
 ## Download
 
-There is no release yet, but every change to `main` is built for all three systems. Open the latest green run on the [CI page](https://github.com/zerosize-audio/sunbox/actions/workflows/ci.yml?query=branch%3Amain+is%3Asuccess), sign in to GitHub and pick your system under **Artifacts**. Each download has both plugins and an `INSTALL.txt`.
+The [releases](https://github.com/zerosize-audio/sunbox/releases) have a zip for each system, with both plugins and an `INSTALL.txt`. Versions below 1.0 are pre-releases.
 
-| System | Artifact | Put the plugins in |
+| System | File | Put the plugins in |
 | --- | --- | --- |
-| macOS 11 or newer, Apple silicon or Intel | `sunbox-macos-universal` | `~/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/CLAP` |
-| Windows, 64-bit | `sunbox-windows-x86_64` | `C:\Program Files\Common Files\VST3` and `C:\Program Files\Common Files\CLAP` |
-| Linux, x86-64 | `sunbox-linux-x86_64` | `~/.vst3` and `~/.clap` |
+| macOS 11 or newer, Apple silicon or Intel | `Sunbox-…-macos-universal.zip` | `~/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/CLAP` |
+| Windows, 64-bit | `Sunbox-…-windows-x86_64.zip` | `C:\Program Files\Common Files\VST3` and `C:\Program Files\Common Files\CLAP` |
+| Linux, x86-64 | `Sunbox-…-linux-x86_64.zip` | `~/.vst3` and `~/.clap` |
 
-GitHub deletes these downloads after 90 days. You can also [build the plugins yourself](#building).
+You can also [build the plugins yourself](#building).
 
 The macOS build isn't notarized. If your DAW refuses to load it, clear the download flag once:
 
@@ -107,7 +107,7 @@ Tests that need JoMoX's files look for them in `private-os/`, which git ignores,
 
 CI doesn't have those files, so run the tests with them before you change the emulation.
 
-To release, set the version in `crates/sunbox-plugin/Cargo.toml` and push notes for it in `docs/releases/<version>.md` to `main`. GitHub then builds all three systems, tags the commit and publishes the release.
+To release, set the version in `crates/sunbox-plugin/Cargo.toml` and push notes for it in `docs/releases/<version>.md` to `main`. GitHub then builds all three systems, tags the commit and publishes the release, as a pre-release while the version is below 1.0.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes the hardware and how it is emulated, including which values are measured and which are estimates. [docs/SYSEX_MAP.md](docs/SYSEX_MAP.md) covers the MIDI controllers, SysEx and patch format.
 
