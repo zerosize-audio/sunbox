@@ -17,14 +17,13 @@ I always wanted to own a SunSyn, but financially it was never an option for me. 
 The easiest way is the [Zerosize Audio manager](https://github.com/zerosize-audio/manager), which installs and updates Sunbox on macOS, Windows and Linux:
 
 1. Download the manager from its [latest release](https://github.com/zerosize-audio/manager/releases/latest) and open it. It isn't signed, so your system warns you the first time; the manager's [README](https://github.com/zerosize-audio/manager#install) explains how to get past that.
-2. Find Sunbox in the list and turn on **PRE-RELEASES** on its card. Versions below 1.0 are pre-releases, which the manager hides until you ask for them.
-3. Press **INSTALL**.
+2. Find Sunbox in the list and press **INSTALL**.
 
 The plugins go to your own plugin folders, so you don't need administrator rights, and the manager shows when an update is out.
 
 ### By hand
 
-The [releases](https://github.com/zerosize-audio/sunbox/releases) have a zip for each system, with both plugins and an `INSTALL.txt`.
+The [latest release](https://github.com/zerosize-audio/sunbox/releases/latest) has a zip for each system, with both plugins and an `INSTALL.txt`.
 
 | System | File | Put the plugins in |
 | --- | --- | --- |
@@ -117,7 +116,7 @@ Tests that need JoMoX's files look for them in `private-os/`, which git ignores,
 
 CI doesn't have those files, so run the tests with them before you change the emulation.
 
-To release, set the version in `crates/sunbox-plugin/Cargo.toml` and push notes for it in `docs/releases/<version>.md` to `main`. GitHub then builds all three systems, tags the commit and publishes the release, as a pre-release while the version is below 1.0.
+To release, set the version in `crates/sunbox-plugin/Cargo.toml` and push notes for it in `docs/releases/<version>.md` to `main`. GitHub then builds all three systems, tags the commit and publishes the release. A version with a suffix, such as `0.2.0-beta.1`, becomes a pre-release.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes the hardware and how it is emulated, including which values are measured and which are estimates. [docs/SYSEX_MAP.md](docs/SYSEX_MAP.md) covers the MIDI controllers, SysEx and patch format.
 

@@ -3,7 +3,7 @@
 # On main, notes in docs/releases/<version>.md for the version in
 # crates/sunbox-plugin/Cargo.toml turn that build into a GitHub release, which also creates
 # the v<version> tag. Without notes, or once the tag exists, nothing is released. Versions
-# below 1.0, or with a suffix such as 1.2.0-beta.1, are pre-releases.
+# with a suffix such as 1.2.0-beta.1 are pre-releases.
 #
 # JoMoX's OS, presets and waves are never fetched here: tests that need them skip themselves.
 name: CI
@@ -165,6 +165,6 @@ jobs:
         run: |
           (cd dist && sha256sum -- *.zip | tee SHA256SUMS.txt)
           pre=()
-          case "$VERSION" in 0.* | *-*) pre=(--prerelease) ;; esac
+          case "$VERSION" in *-*) pre=(--prerelease) ;; esac
           gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" "${pre[@]}" \
             --title "Sunbox $VERSION" --notes-file "docs/releases/$VERSION.md"
