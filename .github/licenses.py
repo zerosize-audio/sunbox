@@ -10,8 +10,10 @@ meta = json.loads(
     subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"])
 )
 ours = set(meta["workspace_members"])
-NAME = re.compile(r"(licen[cs]e|copying|notice|ofl|copyright)", re.I)
+NAME = re.compile(r"(licen[cs]e|copying|notice|[ou]fl|copyright|hack-regular\.txt)", re.I)
 SKIP = {".rs", ".toml", ".py", ".json", ".html"}
+# Published without a license file, although MIT asks for its text: add it with their authors.
+MIT = pathlib.Path("LICENSE-MIT").read_text("utf-8").split("\n\n", 2)[2].strip()
 texts, bare = {}, []
 for package in sorted(meta["packages"], key=lambda p: (p["name"], p["version"])):
     if package["id"] in ours:
@@ -26,7 +28,13 @@ for package in sorted(meta["packages"], key=lambda p: (p["name"], p["version"]))
     for file in found:
         text = file.read_text("utf-8", "replace").strip()
         texts.setdefault(text, []).append(label)
-    if not found:
+    if not found and "MIT" in (package["license"] or ""):
+        authors = [re.sub(r"\s*<.*?>", "", a) for a in package["authors"]]
+        holder = ", ".join(authors) or f"the {package['name']} authors"
+        source = package["repository"] or ""
+        text = f"MIT License\n\nCopyright (c) {holder}\n{source}".strip() + f"\n\n{MIT}"
+        texts.setdefault(text, []).append(label)
+    elif not found:
         bare.append(f"{label} {package['repository'] or ''}")
 
 line = "\n" + "=" * 78 + "\n"
