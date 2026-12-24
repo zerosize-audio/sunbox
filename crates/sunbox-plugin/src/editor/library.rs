@@ -117,8 +117,8 @@ impl EditorUi {
             self.library.shown = self.library.banks.get(place.min(last)).map(|b| b.id);
             self.library.selected = 0;
             self.library.page = 0;
+            self.library.close_questions();
         }
-        self.library.close_questions();
 
         // The synth's memory follows its bank.
         let open = self.open_bank();

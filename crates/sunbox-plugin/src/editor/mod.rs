@@ -1867,6 +1867,30 @@ mod tests {
     }
 
     #[test]
+    fn changes_by_another_instance_do_not_interrupt() {
+        let (mut ui, place) = test_editor("interrupt");
+        let dummy = DummyGuiContext;
+        let setter = ParamSetter::new(&dummy);
+        ui.import_presets(&[preset_file(&place, "One.syx", 0, 2)], &setter);
+        ui.library.storing = true;
+        ui.library.renaming = Some("Half a na".to_owned());
+        let added = place.import(&[preset_file(&place, "Two.syx", 10, 2)]);
+        ui.sync_library();
+        assert_eq!(ui.library.banks.len(), 2);
+        assert!(ui.library.storing);
+        assert_eq!(ui.library.renaming.as_deref(), Some("Half a na"));
+
+        // A question about a bank that is gone goes with it.
+        let (two, _) = added.show.unwrap();
+        ui.library.show(two);
+        ui.library.removing = Some(two);
+        place.remove(two).unwrap();
+        ui.sync_library();
+        assert_eq!(ui.library.removing, None);
+        std::fs::remove_dir_all(place.data).unwrap();
+    }
+
+    #[test]
     fn a_removed_bank_leaves_the_sound_alone() {
         let (mut ui, place) = test_editor("remove");
         let dummy = DummyGuiContext;
