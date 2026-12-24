@@ -118,8 +118,6 @@ CI doesn't have those files, so run the tests with them before you change the em
 
 To release, set the version in `crates/sunbox-plugin/Cargo.toml` and push notes for it in `docs/releases/<version>.md` to `main`. GitHub then builds all three systems, tags the commit and publishes the release. A version with a suffix, such as `0.2.0-beta.1`, becomes a pre-release.
 
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes the hardware and how it is emulated, including which values are measured and which are estimates. [docs/SYSEX_MAP.md](docs/SYSEX_MAP.md) covers the MIDI controllers, SysEx and patch format.
-
 ## License and credits
 
 The code is [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer, and the built-in waves are CC0. The libraries in `vendor/` keep their own licenses (ISC and MIT). The plugins link [vst3-sys](https://github.com/RustAudio/vst3-sys), which is GPL-3.0, and both formats come from the same binary, so the built VST3 and CLAP are under the GPL-3.0 as a whole. The VCOs use [cb-spmp](https://github.com/zerosize-audio/cb-spmp), the filter and VCA [exco](https://github.com/zerosize-audio/exco), and the editor [zerosize-ui](https://github.com/zerosize-audio/ui). Plugin framework: [nih-plug](https://github.com/robbert-vdh/nih-plug).
