@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 
 use nih_plug::prelude::ParamSetter;
 use nih_plug_egui::egui::{Rect, Ui, pos2, vec2};
+use sunbox_core::Rco;
 use zerosize_ui::{Button, DotGraph, KnobSize, Label, Segment, Type, metrics, rule};
 
 use crate::editor::EditorUi;
@@ -172,7 +173,7 @@ impl EditorUi {
         let row1_y = 330.0;
         let col_x = |i: usize, total: usize| x0 + span * (i as f32 + 0.5) / total as f32;
 
-        // 0: RCO 1 Wave (full 0..=251 -> displays #001..#252; also syncs CC 102 when <=127)
+        // 0: RCO 1 Wave (full 0..=251 -> displays #001..#252)
         at(
             ui,
             Rect::from_center_size(pos2(col_x(0, 6), row1_y), vec2(166.0, 148.0)),
@@ -192,19 +193,14 @@ impl EditorUi {
                     ) {
                         patch.deep.rco1_wave_full = w1.clamp(0, 251) as u8;
                         let p = &self.params.rco1_wave;
-                        let cc_v = w1.clamp(0, 127);
                         setter.begin_set_parameter(p);
-                        setter.set_parameter(p, cc_v);
+                        setter.set_parameter(p, w1.clamp(0, 127));
                         setter.end_set_parameter(p);
-                        if w1 <= 127 {
-                            self.shared.send(Control::ControlChange {
-                                cc: 102,
-                                value: cc_v as u8,
-                            });
-                            self.persist_patch_only(patch.clone());
-                        } else {
-                            deep_changed = true;
-                        }
+                        self.shared.send(Control::SetRcoWave {
+                            rco: Rco::One,
+                            wave: patch.deep.rco1_wave_full,
+                        });
+                        self.persist_patch_only(patch.clone());
                     }
                 });
             },
@@ -275,19 +271,14 @@ impl EditorUi {
                     ) {
                         patch.deep.rco2_wave_full = w2.clamp(0, 251) as u8;
                         let p = &self.params.rco2_wave;
-                        let cc_v = w2.clamp(0, 127);
                         setter.begin_set_parameter(p);
-                        setter.set_parameter(p, cc_v);
+                        setter.set_parameter(p, w2.clamp(0, 127));
                         setter.end_set_parameter(p);
-                        if w2 <= 127 {
-                            self.shared.send(Control::ControlChange {
-                                cc: 103,
-                                value: cc_v as u8,
-                            });
-                            self.persist_patch_only(patch.clone());
-                        } else {
-                            deep_changed = true;
-                        }
+                        self.shared.send(Control::SetRcoWave {
+                            rco: Rco::Two,
+                            wave: patch.deep.rco2_wave_full,
+                        });
+                        self.persist_patch_only(patch.clone());
                     }
                 });
             },

@@ -14,9 +14,9 @@
 
 use std::time::Instant;
 
-use sunbox_core::SunboxEngine;
 use sunbox_core::loader::{FirmwareImage, discover_local_firmware};
 use sunbox_core::voice::cv;
+use sunbox_core::{Rco, SunboxEngine};
 
 fn load_fw_or_skip() -> Option<FirmwareImage> {
     let Some(path) = discover_local_firmware() else {
@@ -422,6 +422,84 @@ fn isolated_cb_spmp_vcos_and_tms320c25_rcos_both_sound_via_firmware_mixer_ccs() 
     assert!(
         tms_rco_rms > 0.03,
         "TMS320C25 RCOs produced insufficient audio: {tms_rco_rms}"
+    );
+}
+
+/// Wave pages that the OS has written to the shared RAM of the TMS320C25, two for each voice.
+fn dsp_wave_pages(eng: &SunboxEngine) -> Vec<u16> {
+    eng.bus.dsp.prog_ram[0x02D0..0x02E0].to_vec()
+}
+
+#[test]
+fn turning_a_wave_knob_through_all_waves_keeps_the_velocity_of_held_notes() {
+    const STEP: usize = 1_470; // one frame of the editor at 30 fps
+
+    let Some(fw) = load_fw_or_skip() else {
+        return;
+    };
+    let mut eng = SunboxEngine::new(44_100.0);
+    eng.load_firmware(&fw).expect("boot");
+    let (mut l, mut r) = (vec![0.0f32; 4_410], vec![0.0f32; 4_410]);
+
+    // A quiet VCA that velocity opens: loading a patch resets it to the quiet base level.
+    let mut words = eng.preset_words(0);
+    words[0x1A] = 48;
+    words[0x2D] = ((cv::VEAMT as u16) << 8) | 0x78;
+    eng.send_sysex_single_patch_live(0, &words);
+    eng.render_stereo(&mut l, &mut r);
+    for note in [48, 55, 64] {
+        eng.note_on(0, note, 100);
+    }
+    eng.render_stereo(&mut l, &mut r);
+
+    let vca = |eng: &SunboxEngine| -> Vec<_> {
+        let voices = eng.bus.voices.iter();
+        voices.map(|v| v.cv[cv::VEAMT]).collect()
+    };
+    let played = vca(&eng);
+    assert!(
+        played.iter().any(|&v| v > 2 * 48 * 32),
+        "velocity must open the VCA: {played:?}"
+    );
+
+    for rco in Rco::ALL {
+        for wave in (0..=251).step_by(5) {
+            eng.set_rco_wave(rco, wave);
+            eng.render_stereo(&mut l[..STEP], &mut r[..STEP]);
+            assert_eq!(vca(&eng), played, "{rco:?} wave {wave}");
+            assert_eq!(eng.active_voices(), 3, "{rco:?} wave {wave}");
+            let pages = dsp_wave_pages(&eng);
+            let mut own = pages.iter().skip(rco as usize).step_by(2);
+            assert!(
+                own.all(|p| p >> 8 == u16::from(wave) + 4),
+                "{rco:?} wave {wave} did not reach every voice: {pages:04X?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_wave_set_right_after_a_preset_replaces_the_wave_of_that_preset() {
+    let Some(fw) = load_fw_or_skip() else {
+        return;
+    };
+    let mut eng = SunboxEngine::new(44_100.0);
+    eng.load_firmware(&fw).expect("boot");
+    let (mut l, mut r) = (vec![0.0f32; 8_820], vec![0.0f32; 8_820]);
+
+    let mut words = eng.preset_words(0);
+    words[0x27] = (words[0x27] & 0xFF00) | 0x1E;
+    eng.send_sysex_single_patch_live(0, &words);
+    eng.set_rco_wave(Rco::One, 200);
+    eng.set_rco_wave(Rco::Two, 251);
+    eng.render_stereo(&mut l, &mut r);
+
+    let pages = dsp_wave_pages(&eng);
+    assert!(
+        pages
+            .chunks(2)
+            .all(|p| [p[0] >> 8, p[1] >> 8] == [204, 255]),
+        "{pages:04X?}"
     );
 }
 

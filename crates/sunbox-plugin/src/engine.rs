@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_queue::ArrayQueue;
 use rtrb::{Consumer, Producer, RingBuffer};
-use sunbox_core::{FirmwareImage, SunboxEngine};
+use sunbox_core::{FirmwareImage, Rco, SunboxEngine};
 
 use crate::banks::{Id, Place};
 use crate::init_patch;
@@ -180,6 +180,8 @@ pub enum Control {
     SysEx(Vec<u8>),
     /// Live MIDI CC edit (`cc`, `val`).
     ControlChange { cc: u8, value: u8 },
+    /// Set the wave (`0..=251`) of one RCO, which leaves held notes as they are.
+    SetRcoWave { rco: Rco, wave: u8 },
     /// Program change (`0..=127`).
     ProgramChange(u8),
     /// Commit a full 64-word Single patch via real Sunbox SysEx Bulk Dump + Program Change 0
@@ -519,6 +521,11 @@ fn worker_loop(
                     engine.control_change(0, cc, value);
                     shared.midi_rx_count.fetch_add(1, Ordering::Relaxed);
                 }
+                Control::SetRcoWave { rco, wave } => {
+                    // The host parameter follows as a CC, which ends at wave 127.
+                    loaded_cc.know(RCO_WAVE_CC[rco as usize], wave.min(127));
+                    engine.set_rco_wave(rco, wave);
+                }
                 Control::ProgramChange(prog) => {
                     let p = prog & 0x7F;
                     loaded_cc.track(&select_single_preset(&mut engine, shared, p));
@@ -815,6 +822,9 @@ fn worker_loop(
     }
 }
 
+/// CCs of the wave numbers of RCO 1 and 2.
+const RCO_WAVE_CC: [u8; 2] = [102, 103];
+
 /// CC values of the most recently loaded patch, indexed by CC number.
 ///
 /// After a load the host parameters follow the new patch and come back as CCs. Those carry only
@@ -835,9 +845,14 @@ impl LoadedCcs {
         for (num, value) in primary.chain(EXTRA_PARAM_CC.into_iter().zip(extra)) {
             // Master volume (7) and external input level (13) are not part of a patch.
             if num != 7 && num != 13 {
-                self.0[usize::from(num)] = Some(value.clamp(0, 127) as u8);
+                self.know(num, value.clamp(0, 127) as u8);
             }
         }
+    }
+
+    /// Remembers that the firmware already has `value` for `cc`.
+    fn know(&mut self, cc: u8, value: u8) {
+        self.0[usize::from(cc)] = Some(value);
     }
 
     /// Returns whether `value` only repeats what is already loaded, and remembers it otherwise.
@@ -1184,6 +1199,14 @@ mod tests {
             assert!((l[i] - expected).abs() < 1e-3);
             assert!((r[i] + expected).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn a_wave_above_127_is_not_undone_by_the_cc_of_its_host_parameter() {
+        let mut loaded = LoadedCcs::default();
+        loaded.know(RCO_WAVE_CC[1], 127);
+        assert!(loaded.is_echo(103, 127), "the parameter follows the knob");
+        assert!(!loaded.is_echo(103, 90), "the host automates the wave");
     }
 
     #[test]

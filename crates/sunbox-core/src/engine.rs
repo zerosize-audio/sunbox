@@ -33,6 +33,17 @@ pub struct BootReport {
     pub voice0_cv_writes: u64,
 }
 
+/// One of the two wavetable oscillators of a voice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rco {
+    One,
+    Two,
+}
+
+impl Rco {
+    pub const ALL: [Self; 2] = [Self::One, Self::Two];
+}
+
 /// Pure-silicon Sunbox synthesizer engine.
 #[derive(Clone)]
 pub struct SunboxEngine {
@@ -60,6 +71,8 @@ pub struct SunboxEngine {
     preset0: [u16; 64],
     /// Single patch most recently loaded through the firmware.
     live_single: [u16; 64],
+    /// Waves of RCO 1 and 2 that [`Self::set_rco_wave`] still has to hand to the firmware.
+    panel_waves: [Option<u8>; 2],
 }
 
 impl SunboxEngine {
@@ -85,6 +98,7 @@ impl SunboxEngine {
             booted: false,
             preset0: [0; 64],
             live_single: [0; 64],
+            panel_waves: [None; 2],
         };
         eng.set_sample_rate(sr);
         eng
@@ -282,6 +296,46 @@ impl SunboxEngine {
         self.program_change(ch, 0);
     }
 
+    /// Sets the wave (`0..=251`) of `rco` the way the front-panel knob does. MIDI CC 102/103 only
+    /// reach wave 127, and loading a patch instead would reset the velocity of held notes.
+    ///
+    /// The firmware takes it over after the MIDI bytes that are already waiting, such as a
+    /// Program Change.
+    pub fn set_rco_wave(&mut self, rco: Rco, wave: u8) {
+        self.panel_waves[rco as usize] = Some(wave.min(251));
+    }
+
+    /// Runs the PIC17C44 for `cycles`. On the way, at the first point of its main loop with no MIDI
+    /// left to handle, stores the waves of [`Self::set_rco_wave`] in the wave registers
+    /// (`0x6C`/`0x6D`) and calls the routine of the panel's wave knob (`0x5257`), which sends them
+    /// to the TMS320C25.
+    fn run_cycles_and_set_waves(&mut self, cycles: u64) {
+        /// In the main loop, where RAM bank 0 has just been selected.
+        const MAIN_LOOP: u16 = 0x4005;
+        const SEND_WAVES: u16 = 0x5257;
+
+        let end = self.cpu.cycles + cycles;
+        while self.cpu.cycles < end {
+            let load_due = self.cpu.gpr[0][0] & 0x04 != 0;
+            if self.cpu.pc == MAIN_LOOP && !load_due && self.cpu.pending_midi_rx() == 0 {
+                for (i, wave) in std::mem::take(&mut self.panel_waves)
+                    .into_iter()
+                    .enumerate()
+                {
+                    if let Some(wave) = wave {
+                        self.cpu.gpr[0][0x6C - 0x20 + i] = wave;
+                        let word = &mut self.live_single[0x27 + i];
+                        *word = (*word & 0xFF00) | u16::from(wave);
+                    }
+                }
+                self.cpu.call(SEND_WAVES);
+                self.cpu.run_cycles(end - self.cpu.cycles, &mut self.bus);
+                return;
+            }
+            self.cpu.step(&mut self.bus);
+        }
+    }
+
     /// Switches Single/Multi mode (`0x22<0>`) and, when `enabled` is true, updates Multi NVRAM
     /// slot `multi_idx` (`0xC500 + m * 0x22`) and triggers the running PIC17C44 firmware's
     /// real `Load Multi` routine (`0x49AE`) via MIDI Program Change (`0xC0 | ch, multi_idx`).
@@ -317,6 +371,7 @@ impl SunboxEngine {
 
         let t0 = Instant::now();
         self.booted = false;
+        self.panel_waves = [None; 2];
         self.pic_cyc_acc = 0.0;
         self.rco_phase_acc = 0.0;
         self.dc_x_prev = [0.0; 2];
@@ -494,7 +549,11 @@ impl SunboxEngine {
             let cyc_todo = self.pic_cyc_acc as u64;
             if cyc_todo > 0 {
                 self.pic_cyc_acc -= cyc_todo as f64;
-                self.cpu.run_cycles(cyc_todo, &mut self.bus);
+                if self.panel_waves == [None; 2] {
+                    self.cpu.run_cycles(cyc_todo, &mut self.bus);
+                } else {
+                    self.run_cycles_and_set_waves(cyc_todo);
+                }
             }
 
             // 2. Advance TMS320C25 RCO DSP at exact 35,381.4 Hz native loop rate.
