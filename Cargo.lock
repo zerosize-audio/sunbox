@@ -463,7 +463,7 @@ dependencies = [
 [[package]]
 name = "cb-spmp-handover"
 version = "2.2.0"
-source = "git+https://github.com/zerosize-audio/cb-spmp.git?branch=main#a2a80fb566d652ba20c6ec93b04be8670c99103f"
+source = "git+https://github.com/zerosize-audio/cb-spmp.git?branch=main#68793f2bdb6d368356984c80aa2c8246a4b86b32"
 
 [[package]]
 name = "cc"
