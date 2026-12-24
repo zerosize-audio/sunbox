@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_queue::ArrayQueue;
 use rtrb::{Consumer, Producer, RingBuffer};
-use sunbox_core::{FirmwareImage, Rco, SunboxEngine};
+use sunbox_core::{FirmwareImage, SingleEdit, SunboxEngine};
 
 use crate::banks::{Id, Place};
 use crate::init_patch;
@@ -180,13 +180,10 @@ pub enum Control {
     SysEx(Vec<u8>),
     /// Live MIDI CC edit (`cc`, `val`).
     ControlChange { cc: u8, value: u8 },
-    /// Set the wave (`0..=251`) of one RCO, which leaves held notes as they are.
-    SetRcoWave { rco: Rco, wave: u8 },
+    /// Change some settings of the current patch, which leaves held notes as they are.
+    EditSingle(Box<SingleEdit>),
     /// Program change (`0..=127`).
     ProgramChange(u8),
-    /// Commit a full 64-word Single patch via real Sunbox SysEx Bulk Dump + Program Change 0
-    /// so unmodified OS v2.02 (`0x48E5`) updates every PIC/DSP/LFO/voice parameter.
-    CommitSingleWords(Box<[u16; 64]>),
     /// Select any of the 256 Single presets (`0..=255`, Bank A 0..127 / Bank B 128..255).
     SelectSinglePreset(u8),
     /// Store 64-word Single patch into NVRAM slot `slot` (`0..=255`).
@@ -521,25 +518,24 @@ fn worker_loop(
                     engine.control_change(0, cc, value);
                     shared.midi_rx_count.fetch_add(1, Ordering::Relaxed);
                 }
-                Control::SetRcoWave { rco, wave } => {
-                    // The host parameter follows as a CC, which ends at wave 127.
-                    loaded_cc.know(RCO_WAVE_CC[rco as usize], wave.min(127));
-                    engine.set_rco_wave(rco, wave);
+                Control::EditSingle(edit) => {
+                    if engine.is_booted() {
+                        if engine.edit_single(&edit) {
+                            loaded_cc.track_waves(&edit);
+                        } else {
+                            loaded_cc.track(edit.words());
+                            engine.send_sysex_single_patch_live(0, edit.words());
+                            shared.sysex_tx_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        *shared
+                            .patch_words
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = *edit.words();
+                    }
                 }
                 Control::ProgramChange(prog) => {
                     let p = prog & 0x7F;
                     loaded_cc.track(&select_single_preset(&mut engine, shared, p));
-                }
-                Control::CommitSingleWords(words) => {
-                    if engine.is_booted() {
-                        loaded_cc.track(&words);
-                        engine.send_sysex_single_patch_live(0, &words);
-                        shared.sysex_tx_count.fetch_add(1, Ordering::Relaxed);
-                        *shared
-                            .patch_words
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner) = *words;
-                    }
                 }
                 Control::SelectSinglePreset(slot) => {
                     loaded_cc.track(&select_single_preset(&mut engine, shared, slot));
@@ -822,9 +818,6 @@ fn worker_loop(
     }
 }
 
-/// CCs of the wave numbers of RCO 1 and 2.
-const RCO_WAVE_CC: [u8; 2] = [102, 103];
-
 /// CC values of the most recently loaded patch, indexed by CC number.
 ///
 /// After a load the host parameters follow the new patch and come back as CCs. Those carry only
@@ -845,14 +838,19 @@ impl LoadedCcs {
         for (num, value) in primary.chain(EXTRA_PARAM_CC.into_iter().zip(extra)) {
             // Master volume (7) and external input level (13) are not part of a patch.
             if num != 7 && num != 13 {
-                self.know(num, value.clamp(0, 127) as u8);
+                self.0[usize::from(num)] = Some(value.clamp(0, 127) as u8);
             }
         }
     }
 
-    /// Remembers that the firmware already has `value` for `cc`.
-    fn know(&mut self, cc: u8, value: u8) {
-        self.0[usize::from(cc)] = Some(value);
+    /// Remembers the RCO waves of an edit: their CCs follow it, and end at wave 127.
+    fn track_waves(&mut self, edit: &SingleEdit) {
+        for (cc, word) in [(102, 0x27), (103, 0x28)] {
+            if edit.changed(word) & 0x00FF != 0 {
+                let [wave, _] = edit.words()[word].to_le_bytes();
+                self.0[cc] = Some(wave.min(127));
+            }
+        }
     }
 
     /// Returns whether `value` only repeats what is already loaded, and remembers it otherwise.
@@ -1204,8 +1202,12 @@ mod tests {
     #[test]
     fn a_wave_above_127_is_not_undone_by_the_cc_of_its_host_parameter() {
         let mut loaded = LoadedCcs::default();
-        loaded.know(RCO_WAVE_CC[1], 127);
+        let old = [0; 64];
+        let mut new = old;
+        new[0x28] = 200;
+        loaded.track_waves(&SingleEdit::between(&old, &new));
         assert!(loaded.is_echo(103, 127), "the parameter follows the knob");
+        assert!(!loaded.is_echo(102, 0), "the other wave was not edited");
         assert!(!loaded.is_echo(103, 90), "the host automates the wave");
     }
 
@@ -1291,7 +1293,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
 
-        // 1. Commit deep Single parameters (RCO Bank 4, Wave #181, whole-bank loop, FM=200, Name)
+        // 1. Edit deep Single parameters (RCO Bank 4, Wave #181, whole-bank loop, FM=200, Name)
         let mut patch = PersistedPatch {
             name: "Phase6 Test".to_owned(),
             rco_bank: 4,
@@ -1314,10 +1316,10 @@ mod tests {
             curve: 2,
             dest: 25,
         };
-        let words = patch.pack_words(&PARAM_DEFAULTS, &[0; 5]);
-        worker
-            .shared
-            .send(Control::CommitSingleWords(Box::new(words)));
+        let old = PersistedPatch::default().pack_words(&PARAM_DEFAULTS, &[0; 5]);
+        let new = patch.pack_words(&PARAM_DEFAULTS, &[0; 5]);
+        let edit = SingleEdit::between(&old, &new);
+        worker.shared.send(Control::EditSingle(Box::new(edit)));
 
         // 2. Hot-load a custom 256-sample Q15 square wave into Bank 4 Slot 180
         let mut custom_page = [0i16; 256];
@@ -1337,7 +1339,7 @@ mod tests {
             rom_wave: 180,
         });
 
-        // Drain ~120 ms so PIC17C44 executes Load Single (0x48E5) and telemetry updates
+        // Drain ~120 ms so PIC17C44 takes the edit over and telemetry updates
         let mut frames = 0usize;
         let t_end = Instant::now() + Duration::from_secs(3);
         while frames < 6_000 && Instant::now() < t_end {
@@ -1560,12 +1562,11 @@ mod tests {
         assert_eq!(run_and_read_patch(&mut worker), bank.singles[200]);
         assert_eq!(worker.shared.multi_presets.lock().unwrap()[5][0], 0x1234);
 
-        // A live edit runs through NVRAM slot 0, which holds preset 1.
+        // An edit of a level loads the patch through NVRAM slot 0, which holds preset 1.
         let mut edited = bank.singles[200];
         edited[0x19] = 0x0055;
-        worker
-            .shared
-            .send(Control::CommitSingleWords(Box::new(edited)));
+        let edit = SingleEdit::between(&bank.singles[200], &edited);
+        worker.shared.send(Control::EditSingle(Box::new(edit)));
         assert_eq!(run_and_read_patch(&mut worker), edited);
         worker.shared.send(Control::SelectSinglePreset(0));
         assert_eq!(run_and_read_patch(&mut worker), bank.singles[0]);

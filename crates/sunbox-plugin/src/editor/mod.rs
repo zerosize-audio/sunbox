@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use nih_plug::prelude::{Editor, IntParam, ParamSetter};
 use nih_plug_egui::create_egui_editor;
 use nih_plug_egui::egui::{self, CornerRadius, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
+use sunbox_core::SingleEdit;
 use zerosize_ui::{
     AmountSlider, Button, Capsule, Field, Header, Icon, Knob, KnobSize, Label, Node, NodeLayout,
     NodeState, Readout, Segment, Skin, Switch, TabBar, Type, body, entry, faceplate, metrics,
@@ -262,17 +263,23 @@ impl EditorUi {
             .unwrap_or_else(PoisonError::into_inner) = patch;
     }
 
-    /// Persists `patch` into DAW `#[persist]` state AND transmits all 64 words through the
-    /// running PIC17C44 firmware's real SysEx Bulk Dump + Program Change 0 (`0x48E5`).
+    /// Persists `patch` into DAW `#[persist]` state AND sends what it changes to the engine.
     pub(super) fn commit_persisted_patch(&self, mut patch: PersistedPatch) {
-        let words = self.pack_current_single_words(&mut patch);
-        *self
-            .params
-            .persisted_patch
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = patch;
-        self.shared
-            .send(Control::CommitSingleWords(Box::new(words)));
+        let new = self.pack_current_single_words(&mut patch);
+        let mut old = {
+            let mut persisted = self
+                .params
+                .persisted_patch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *persisted, patch)
+        };
+        // Packed with the same CCs, so that only the settings of `patch` itself differ.
+        let old = self.pack_current_single_words(&mut old);
+        let edit = SingleEdit::between(&old, &new);
+        if !edit.is_empty() {
+            self.shared.send(Control::EditSingle(Box::new(edit)));
+        }
     }
 
     /// Refreshes the WaveFlash preview snapshot in the worker whenever any inspected bank/wave

@@ -261,7 +261,7 @@ impl Pic17c44 {
         self.sp = (self.sp + 1) & 15;
     }
 
-    /// Calls the firmware routine at `addr`, which returns to the current instruction.
+    /// Calls the firmware routine at `addr`, which returns to where the CPU is now.
     pub(crate) fn call(&mut self, addr: u16) {
         self.push_stack(self.pc);
         self.pc = addr;

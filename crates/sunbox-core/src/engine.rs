@@ -6,6 +6,7 @@
 //! - `PORTB<3>` 1-wire serial dual-LFO co-processor
 //! - 8× Discrete Analog Voice Cards powered by CB-SPMP VCO 1 & VCO 2
 
+use std::ops::Range;
 use std::time::Instant;
 
 use crate::bus::SunboxBus;
@@ -33,15 +34,115 @@ pub struct BootReport {
     pub voice0_cv_writes: u64,
 }
 
-/// One of the two wavetable oscillators of a voice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Rco {
-    One,
-    Two,
+/// A change to some settings of the current Single patch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SingleEdit {
+    words: [u16; 64],
+    /// The bits of `words` that the edit changes.
+    changed: [u16; 64],
 }
 
-impl Rco {
-    pub const ALL: [Self; 2] = [Self::One, Self::Two];
+impl SingleEdit {
+    /// The edit that turns the patch `old` into `new`.
+    #[must_use]
+    pub fn between(old: &[u16; 64], new: &[u16; 64]) -> Self {
+        Self {
+            words: *new,
+            changed: std::array::from_fn(|i| old[i] ^ new[i]),
+        }
+    }
+
+    /// The whole patch after the edit.
+    #[must_use]
+    pub const fn words(&self) -> &[u16; 64] {
+        &self.words
+    }
+
+    /// Whether the edit leaves the patch as it was.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.changed == [0; 64]
+    }
+
+    /// Adds a `later` edit.
+    fn add(&mut self, later: &Self) {
+        later.apply_to(&mut self.words);
+        for (changed, later) in self.changed.iter_mut().zip(later.changed) {
+            *changed |= later;
+        }
+    }
+
+    fn apply_to(&self, words: &mut [u16; 64]) {
+        for ((word, new), changed) in words.iter_mut().zip(self.words).zip(self.changed) {
+            *word = (*word & !changed) | (new & changed);
+        }
+    }
+
+    /// The routines of the OS that send the changed settings on, last one first.
+    fn routines(&self) -> impl Iterator<Item = u16> {
+        let any = |words: Range<usize>| self.changed[words].iter().any(|&bits| bits != 0);
+        let [rco_octaves, rco_bank] = [0x00F0, 0xFF00].map(|bits| self.changed[0x02] & bits != 0);
+        [
+            (0x63A2, any(0x00..0x02) || rco_octaves), // tunes the held notes
+            (0x4976, any(0x35..0x36) || any(0x3A..0x40)), // display: pan, output, name
+            (0x469A, any(0x29..0x2D)),                // LFOs
+            (0x691D, any(0x20..0x25)),                // switches of the voices
+            (0x5257, rco_bank || any(0x08..0x0C) || any(0x27..0x29)), // RCO waves, loops, FM
+            (0x0CC6, any(0x35..0x36)),                // pan
+        ]
+        .into_iter()
+        .filter_map(|(routine, needed)| needed.then_some(routine))
+    }
+
+    /// Whether the edit leaves the levels alone that velocity and controllers modulate for each
+    /// voice (low bytes of words `0x04..=0x1F`).
+    fn is_for_panel(&self) -> bool {
+        self.changed[0x04..0x0C]
+            .iter()
+            .all(|bits| bits.to_le_bytes()[0] == 0)
+            && self.changed[0x0C..0x20] == [0; 0x14]
+    }
+
+    /// The bits of word `index` that the edit changes.
+    #[must_use]
+    pub const fn changed(&self, index: usize) -> u16 {
+        self.changed[index]
+    }
+}
+
+/// The registers of the OS (RAM bank, address) that hold the low and the high byte of a word of the
+/// current Single patch, as its `Load Single` routine fills them (`0x0D3C..=0x0DC3`, `0x475A`).
+const fn panel_registers(word: usize) -> [Option<(usize, usize)>; 2] {
+    const fn both(bank: usize, low: usize, high: usize) -> [Option<(usize, usize)>; 2] {
+        [Some((bank, low)), Some((bank, high))]
+    }
+    const fn high(bank: usize, addr: usize) -> [Option<(usize, usize)>; 2] {
+        [None, Some((bank, addr))]
+    }
+    match word {
+        0x00 => both(0, 0x35, 0x60), // RCO 1 fine, VCO 1 octave
+        0x01 => both(0, 0x36, 0x61), // RCO 2 fine, VCO 2 octave
+        0x02 => both(0, 0x6E, 0x3B), // key and glide mode, RCO octaves; RCO bank
+        0x03 => both(0, 0xD2, 0xF0), // arpeggio and clock divider
+        0x04..=0x07 => high(0, 0x45 + 2 * (word - 0x04)), // controller targets
+        0x08 => high(1, 0xCB),       // RCO loop start
+        0x09 => high(1, 0xCD),       // RCO sample start
+        0x0A => high(1, 0xC9),       // RCO FM
+        0x0B => high(1, 0xCA),       // RCO fine loop
+        0x20..=0x24 => both(1, 0x42 + 2 * (word - 0x20), 0x43 + 2 * (word - 0x20)), // switches
+        0x25 => both(1, 0xBE, 0x26), // morph, glide
+        0x26 => both(0, 0xD1, 0x33), // VCO 2 detune, tune
+        0x27 => both(0, 0x6C, 0xE6), // RCO 1 wave, loop range
+        0x28 => both(0, 0x6D, 0xE7), // RCO 2 wave, loop range
+        0x29 => both(0, 0xC0, 0xC1), // LFO modes
+        0x2A => both(0, 0xC2, 0xC3), // LFO delays
+        0x2B => both(0, 0xC5, 0xC4), // LFO 1 speed
+        0x2C => both(0, 0xC7, 0xC6), // LFO 2 speed
+        0x2D..=0x34 => both(0, 0xA0 + 2 * (word - 0x2D), 0xA1 + 2 * (word - 0x2D)), // velocity
+        0x35 => [Some((1, 0xB6)), Some((0, 0xE8))], // output, pan
+        0x36..=0x39 => both(0, 0x44 + 2 * (word - 0x36), 0x40 + (word - 0x36)), // controllers
+        _ => [None, None],
+    }
 }
 
 /// Pure-silicon Sunbox synthesizer engine.
@@ -71,8 +172,8 @@ pub struct SunboxEngine {
     preset0: [u16; 64],
     /// Single patch most recently loaded through the firmware.
     live_single: [u16; 64],
-    /// Waves of RCO 1 and 2 that [`Self::set_rco_wave`] still has to hand to the firmware.
-    panel_waves: [Option<u8>; 2],
+    /// What [`Self::edit_single`] still has to hand to the firmware.
+    pending_edit: Option<SingleEdit>,
 }
 
 impl SunboxEngine {
@@ -98,7 +199,7 @@ impl SunboxEngine {
             booted: false,
             preset0: [0; 64],
             live_single: [0; 64],
-            panel_waves: [None; 2],
+            pending_edit: None,
         };
         eng.set_sample_rate(sr);
         eng
@@ -296,43 +397,72 @@ impl SunboxEngine {
         self.program_change(ch, 0);
     }
 
-    /// Sets the wave (`0..=251`) of `rco` the way the front-panel knob does. MIDI CC 102/103 only
-    /// reach wave 127, and loading a patch instead would reset the velocity of held notes.
+    /// Makes `edit` the way the front panel does: sets the registers of the settings and calls the
+    /// routines that send them on. Loading the patch instead ([`Self::send_sysex_single_patch_live`])
+    /// would reset the velocity of held notes.
     ///
-    /// The firmware takes it over after the MIDI bytes that are already waiting, such as a
-    /// Program Change.
-    pub fn set_rco_wave(&mut self, rco: Rco, wave: u8) {
-        self.panel_waves[rco as usize] = Some(wave.min(251));
+    /// The firmware takes the edit over after the MIDI bytes that are already waiting; a Program
+    /// Change sent before that replaces it. Returns `false`, and does nothing, if the patch has to
+    /// be loaded: in Multi mode, and for the levels that velocity modulates, which have CCs.
+    pub fn edit_single(&mut self, edit: &SingleEdit) -> bool {
+        let is_multi = self.cpu.gpr[0][0x22 - 0x20] & 0x01 != 0;
+        if is_multi || !edit.is_for_panel() {
+            return false;
+        }
+        edit.apply_to(&mut self.live_single);
+        match &mut self.pending_edit {
+            Some(pending) => pending.add(edit),
+            none => *none = Some(edit.clone()),
+        }
+        true
     }
 
-    /// Runs the PIC17C44 for `cycles`. On the way, at the first point of its main loop with no MIDI
-    /// left to handle, stores the waves of [`Self::set_rco_wave`] in the wave registers
-    /// (`0x6C`/`0x6D`) and calls the routine of the panel's wave knob (`0x5257`), which sends them
-    /// to the TMS320C25.
-    fn run_cycles_and_set_waves(&mut self, cycles: u64) {
+    /// Runs the PIC17C44 for `cycles` and makes the pending edit on the way, at the first point of
+    /// its main loop with no MIDI or patch load left to handle.
+    fn run_cycles_with_edit(&mut self, cycles: u64) {
         /// In the main loop, where RAM bank 0 has just been selected.
         const MAIN_LOOP: u16 = 0x4005;
-        const SEND_WAVES: u16 = 0x5257;
 
         let end = self.cpu.cycles + cycles;
         while self.cpu.cycles < end {
             let load_due = self.cpu.gpr[0][0] & 0x04 != 0;
-            if self.cpu.pc == MAIN_LOOP && !load_due && self.cpu.pending_midi_rx() == 0 {
-                for (i, wave) in std::mem::take(&mut self.panel_waves)
-                    .into_iter()
-                    .enumerate()
-                {
-                    if let Some(wave) = wave {
-                        self.cpu.gpr[0][0x6C - 0x20 + i] = wave;
-                        let word = &mut self.live_single[0x27 + i];
-                        *word = (*word & 0xFF00) | u16::from(wave);
-                    }
-                }
-                self.cpu.call(SEND_WAVES);
+            if self.cpu.pc == MAIN_LOOP
+                && !load_due
+                && self.cpu.pending_midi_rx() == 0
+                && let Some(edit) = self.pending_edit.take()
+            {
+                self.make_edit(&edit);
                 self.cpu.run_cycles(end - self.cpu.cycles, &mut self.bus);
                 return;
             }
             self.cpu.step(&mut self.bus);
+        }
+    }
+
+    fn make_edit(&mut self, edit: &SingleEdit) {
+        let mut words = self.edit_buffer_words();
+        edit.apply_to(&mut words);
+        self.bus.sram[0x0300..0x0320].copy_from_slice(&words[..0x20]);
+        self.bus.sram[0x0400..0x0420].copy_from_slice(&words[0x20..]);
+
+        for (i, (word, changed)) in edit.words.iter().zip(edit.changed).enumerate() {
+            let bytes = word.to_le_bytes().into_iter().zip(changed.to_le_bytes());
+            for ((byte, changed), register) in bytes.zip(panel_registers(i)) {
+                if let Some((bank, addr)) = register
+                    && changed != 0
+                {
+                    self.cpu.gpr[bank][addr - 0x20] = byte;
+                }
+            }
+        }
+        // The OS keeps the speed of the panning apart as well (`0x0D9E`).
+        let [_, pan_changed] = edit.changed[0x35].to_le_bytes();
+        if pan_changed != 0 {
+            let [_, pan] = edit.words[0x35].to_le_bytes();
+            self.cpu.gpr[0][0x5D - 0x20] = pan >> 3;
+        }
+        for routine in edit.routines() {
+            self.cpu.call(routine);
         }
     }
 
@@ -371,7 +501,7 @@ impl SunboxEngine {
 
         let t0 = Instant::now();
         self.booted = false;
-        self.panel_waves = [None; 2];
+        self.pending_edit = None;
         self.pic_cyc_acc = 0.0;
         self.rco_phase_acc = 0.0;
         self.dc_x_prev = [0.0; 2];
@@ -473,7 +603,9 @@ impl SunboxEngine {
     }
 
     /// Helper: sends a MIDI Program Change (`0xC0 | ch, program`) through the hardware USART.
+    /// It replaces an edit that is still waiting ([`Self::edit_single`]).
     pub fn program_change(&mut self, ch: u8, program: u8) {
+        self.pending_edit = None;
         self.send_midi(&[0xC0 | (ch & 0x0F), program & 0x7F]);
     }
 
@@ -549,10 +681,10 @@ impl SunboxEngine {
             let cyc_todo = self.pic_cyc_acc as u64;
             if cyc_todo > 0 {
                 self.pic_cyc_acc -= cyc_todo as f64;
-                if self.panel_waves == [None; 2] {
+                if self.pending_edit.is_none() {
                     self.cpu.run_cycles(cyc_todo, &mut self.bus);
                 } else {
-                    self.run_cycles_and_set_waves(cyc_todo);
+                    self.run_cycles_with_edit(cyc_todo);
                 }
             }
 

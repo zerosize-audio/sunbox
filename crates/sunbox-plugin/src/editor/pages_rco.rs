@@ -8,12 +8,10 @@ use std::sync::atomic::Ordering;
 
 use nih_plug::prelude::ParamSetter;
 use nih_plug_egui::egui::{Rect, Ui, pos2, vec2};
-use sunbox_core::Rco;
 use zerosize_ui::{Button, DotGraph, KnobSize, Label, Segment, Type, metrics, rule};
 
 use crate::editor::EditorUi;
 use crate::editor::widgets::{at, deep_knob, named_stepper};
-use crate::engine::Control;
 use crate::params::PARAM_CC;
 use crate::patch_model::{RCO_OCTAVE_LABELS, SingleDeepParams, WAVE_BANK_NAMES, loop_range_label};
 
@@ -196,11 +194,7 @@ impl EditorUi {
                         setter.begin_set_parameter(p);
                         setter.set_parameter(p, w1.clamp(0, 127));
                         setter.end_set_parameter(p);
-                        self.shared.send(Control::SetRcoWave {
-                            rco: Rco::One,
-                            wave: patch.deep.rco1_wave_full,
-                        });
-                        self.persist_patch_only(patch.clone());
+                        deep_changed = true;
                     }
                 });
             },
@@ -274,11 +268,7 @@ impl EditorUi {
                         setter.begin_set_parameter(p);
                         setter.set_parameter(p, w2.clamp(0, 127));
                         setter.end_set_parameter(p);
-                        self.shared.send(Control::SetRcoWave {
-                            rco: Rco::Two,
-                            wave: patch.deep.rco2_wave_full,
-                        });
-                        self.persist_patch_only(patch.clone());
+                        deep_changed = true;
                     }
                 });
             },

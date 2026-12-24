@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use sunbox_core::loader::{FirmwareImage, discover_local_firmware};
 use sunbox_core::voice::cv;
-use sunbox_core::{Rco, SunboxEngine};
+use sunbox_core::{SingleEdit, SunboxEngine};
 
 fn load_fw_or_skip() -> Option<FirmwareImage> {
     let Some(path) = discover_local_firmware() else {
@@ -425,82 +425,232 @@ fn isolated_cb_spmp_vcos_and_tms320c25_rcos_both_sound_via_firmware_mixer_ccs() 
     );
 }
 
-/// Wave pages that the OS has written to the shared RAM of the TMS320C25, two for each voice.
-fn dsp_wave_pages(eng: &SunboxEngine) -> Vec<u16> {
-    eng.bus.dsp.prog_ram[0x02D0..0x02E0].to_vec()
-}
-
-#[test]
-fn turning_a_wave_knob_through_all_waves_keeps_the_velocity_of_held_notes() {
-    const STEP: usize = 1_470; // one frame of the editor at 30 fps
-
-    let Some(fw) = load_fw_or_skip() else {
-        return;
-    };
+/// A booted engine with a quiet VCA that velocity opens: loading a patch resets it to the quiet
+/// base level. Returns the words of its patch as well.
+fn velocity_patch(fw: &FirmwareImage) -> (SunboxEngine, [u16; 64]) {
     let mut eng = SunboxEngine::new(44_100.0);
-    eng.load_firmware(&fw).expect("boot");
-    let (mut l, mut r) = (vec![0.0f32; 4_410], vec![0.0f32; 4_410]);
-
-    // A quiet VCA that velocity opens: loading a patch resets it to the quiet base level.
+    eng.load_firmware(fw).expect("boot");
     let mut words = eng.preset_words(0);
     words[0x1A] = 48;
     words[0x2D] = ((cv::VEAMT as u16) << 8) | 0x78;
     eng.send_sysex_single_patch_live(0, &words);
+    run(&mut eng, 4_410);
+    (eng, words)
+}
+
+fn run(eng: &mut SunboxEngine, frames: usize) {
+    let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
     eng.render_stereo(&mut l, &mut r);
+}
+
+fn vca_levels(eng: &SunboxEngine) -> Vec<u16> {
+    let voices = eng.bus.voices.iter();
+    voices.map(|v| v.cv[cv::VEAMT]).collect()
+}
+
+/// Everything an edit can reach outside the notes: the edit buffer, the settings the OS keeps in
+/// RAM, the shared RAM of the TMS320C25 (waves, loops, FM, bank), the LFOs and the display.
+fn settings_reached(eng: &SunboxEngine) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    let mut add =
+        |name: &str, addr: usize, value: u32| out.push((format!("{name} {addr:02X}"), value));
+    for (i, w) in eng.edit_buffer_words().into_iter().enumerate() {
+        // The OS stores the voice switches along with the channel it is refreshing.
+        let setting = if i == 0x20 { 0x1FFF } else { 0xFFFF };
+        add("word", i, (w & setting).into());
+    }
+    let ram = [
+        (
+            0,
+            &[
+                0x33, 0x35, 0x36, 0x3B, 0x5D, 0x60, 0x61, 0x69, 0x6C, 0x6D, 0x6E,
+            ][..],
+        ),
+        (0, &[0xD1, 0xD2, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF0]),
+        (1, &[0x26, 0xB6, 0xBE, 0xC9, 0xCA, 0xCB, 0xCD]),
+    ];
+    let blocks = [
+        (0, 0x40..0x4C),
+        (0, 0xA0..0xB0),
+        (0, 0xC0..0xC8),
+        (1, 0x42..0x92),
+    ];
+    let ram = ram
+        .into_iter()
+        .flat_map(|(bank, addrs)| addrs.iter().map(move |&a| (bank, a)));
+    let blocks = blocks
+        .into_iter()
+        .flat_map(|(bank, addrs)| addrs.map(move |a| (bank, a)));
+    for (bank, addr) in ram.chain(blocks) {
+        // The OS keeps the channel it is refreshing in the other bits of these.
+        let setting = match (bank, addr) {
+            (0, 0xE8) => 0x07,
+            (1, _) if addr < 0x92 && addr % 10 == 7 => 0x1F,
+            _ => 0xFF,
+        };
+        let value = eng.cpu.gpr[bank][addr - 0x20] & setting;
+        add(&format!("bank {bank}"), addr, value.into());
+    }
+    for addr in 0x02D0..0x0300 {
+        add("dsp", addr, eng.bus.dsp.prog_ram[addr].into());
+    }
+    for (i, line) in eng.bus.lcd.lines().iter().enumerate() {
+        for (column, c) in line.chars().enumerate() {
+            add("display", 0x100 * i + column, c.into());
+        }
+    }
+    out
+}
+
+/// One edit for every control of the plugin that is not a CC, as (name, word, value, mask).
+const PANEL_EDITS: [(&str, usize, u16, u16); 31] = [
+    ("RCO 1 fine", 0x00, 0x0015, 0x00FF),
+    ("RCO 2 fine", 0x01, 0x00E0, 0x00FF),
+    ("RCO 1 octave", 0x02, 0x0020, 0x0030),
+    ("RCO 2 octave", 0x02, 0x0000, 0x00C0),
+    ("key mode", 0x02, 0x0008, 0x000C),
+    ("glide mode", 0x02, 0x0002, 0x0003),
+    ("RCO bank", 0x02, 0x0300, 0x0700),
+    ("clock divider", 0x03, 0x0500, 0xFF00),
+    ("arpeggio divider", 0x03, 0x0031, 0x00FF),
+    ("controller 1 target", 0x04, 0x5300, 0xFF00),
+    ("controller 4 target", 0x07, 0x9100, 0xFF00),
+    ("loop start", 0x08, 0x2300, 0xFF00),
+    ("sample start", 0x09, 0x3400, 0xFF00),
+    ("RCO FM", 0x0A, 0x4500, 0xFF00),
+    ("fine loop", 0x0B, 0x5600, 0xFF00),
+    ("VCO 1 restart", 0x22, 0x0080, 0x0080),
+    ("RCO 1 wave", 0x27, 0x00C8, 0x00FF),
+    ("RCO 1 loop range", 0x27, 0x0F00, 0xFF00),
+    ("RCO 2 wave", 0x28, 0x00FB, 0x00FF),
+    ("RCO 2 loop range", 0x28, 0x3F00, 0xFF00),
+    ("LFO 1 slow", 0x29, 0x0010, 0x0010),
+    ("LFO 1 clock", 0x29, 0x0040, 0x0040),
+    ("LFO 2 clock", 0x29, 0x4000, 0x4000),
+    ("LFO 1 speed", 0x2B, 0x0123, 0xFFFF),
+    ("LFO 2 speed", 0x2C, 0x0045, 0xFFFF),
+    ("velocity slot 3", 0x2F, 0x5340, 0xFFFF),
+    ("pan", 0x35, 0x5A00, 0xFF00),
+    ("output", 0x35, 0x0003, 0x00FF),
+    ("controller 1", 0x36, 0x0B2A, 0xFFFF),
+    ("controller 4", 0x39, 0x81F0, 0xFFFF),
+    ("name", 0x3A, 0x5A51, 0xFFFF),
+];
+
+#[test]
+fn an_edit_keeps_the_velocity_of_held_notes() {
+    let Some(fw) = load_fw_or_skip() else {
+        return;
+    };
+    let (mut eng, mut words) = velocity_patch(&fw);
     for note in [48, 55, 64] {
         eng.note_on(0, note, 100);
     }
-    eng.render_stereo(&mut l, &mut r);
-
-    let vca = |eng: &SunboxEngine| -> Vec<_> {
-        let voices = eng.bus.voices.iter();
-        voices.map(|v| v.cv[cv::VEAMT]).collect()
-    };
-    let played = vca(&eng);
+    run(&mut eng, 4_410);
+    let played = vca_levels(&eng);
     assert!(
         played.iter().any(|&v| v > 2 * 48 * 32),
         "velocity must open the VCA: {played:?}"
     );
 
-    for rco in Rco::ALL {
-        for wave in (0..=251).step_by(5) {
-            eng.set_rco_wave(rco, wave);
-            eng.render_stereo(&mut l[..STEP], &mut r[..STEP]);
-            assert_eq!(vca(&eng), played, "{rco:?} wave {wave}");
-            assert_eq!(eng.active_voices(), 3, "{rco:?} wave {wave}");
-            let pages = dsp_wave_pages(&eng);
-            let mut own = pages.iter().skip(rco as usize).step_by(2);
-            assert!(
-                own.all(|p| p >> 8 == u16::from(wave) + 4),
-                "{rco:?} wave {wave} did not reach every voice: {pages:04X?}"
-            );
+    let mut lost = Vec::new();
+    for (name, word, value, mask) in PANEL_EDITS {
+        let old = words;
+        words[word] = (words[word] & !mask) | value;
+        assert!(
+            eng.edit_single(&SingleEdit::between(&old, &words)),
+            "{name}"
+        );
+        run(&mut eng, 1_470);
+        assert_eq!(eng.edit_buffer_words()[word], words[word], "{name}");
+        if vca_levels(&eng) != played || eng.active_voices() != 3 {
+            lost.push(name);
         }
+    }
+    assert!(lost.is_empty(), "velocity lost by {lost:?}");
+}
+
+#[test]
+fn an_edit_reaches_the_same_settings_as_loading_the_patch() {
+    let Some(fw) = load_fw_or_skip() else {
+        return;
+    };
+    let (eng, old) = velocity_patch(&fw);
+    for (name, word, value, mask) in PANEL_EDITS {
+        let mut new = old;
+        new[word] = (new[word] & !mask) | value;
+        assert_ne!(new, old, "{name} must change something");
+
+        let (mut edited, mut loaded) = (eng.clone(), eng.clone());
+        assert!(
+            edited.edit_single(&SingleEdit::between(&old, &new)),
+            "{name}"
+        );
+        loaded.send_sysex_single_patch_live(0, &new);
+        run(&mut edited, 4_410);
+        run(&mut loaded, 4_410);
+
+        let [edited, loaded] = [&edited, &loaded].map(settings_reached);
+        let differ: Vec<_> = edited.iter().zip(&loaded).filter(|(e, l)| e != l).collect();
+        assert!(differ.is_empty(), "{name}: edited, loaded {differ:X?}");
     }
 }
 
 #[test]
-fn a_wave_set_right_after_a_preset_replaces_the_wave_of_that_preset() {
+fn held_notes_follow_the_fine_tune_and_octave_of_an_rco() {
     let Some(fw) = load_fw_or_skip() else {
         return;
     };
-    let mut eng = SunboxEngine::new(44_100.0);
-    eng.load_firmware(&fw).expect("boot");
-    let (mut l, mut r) = (vec![0.0f32; 8_820], vec![0.0f32; 8_820]);
+    let (mut eng, old) = velocity_patch(&fw);
+    eng.note_on(0, 60, 100);
+    run(&mut eng, 4_410);
+    let pitches = |eng: &SunboxEngine| eng.bus.dsp.prog_ram[0x02A0..0x02D0].to_vec();
+    let before = pitches(&eng);
 
-    let mut words = eng.preset_words(0);
-    words[0x27] = (words[0x27] & 0xFF00) | 0x1E;
-    eng.send_sysex_single_patch_live(0, &words);
-    eng.set_rco_wave(Rco::One, 200);
-    eng.set_rco_wave(Rco::Two, 251);
-    eng.render_stereo(&mut l, &mut r);
+    let mut new = old;
+    new[0x00] = (new[0x00] & 0xFF00) | 0x40;
+    assert!(eng.edit_single(&SingleEdit::between(&old, &new)));
+    run(&mut eng, 4_410);
+    let fine = pitches(&eng);
+    assert_ne!(fine, before, "fine tune");
 
-    let pages = dsp_wave_pages(&eng);
-    assert!(
-        pages
-            .chunks(2)
-            .all(|p| [p[0] >> 8, p[1] >> 8] == [204, 255]),
-        "{pages:04X?}"
-    );
+    let old = new;
+    new[0x02] = (new[0x02] & !0x30) | 0x20;
+    assert!(eng.edit_single(&SingleEdit::between(&old, &new)));
+    run(&mut eng, 4_410);
+    assert_ne!(pitches(&eng), fine, "octave");
+}
+
+#[test]
+fn edits_and_preset_loads_take_effect_in_the_order_they_were_made() {
+    let Some(fw) = load_fw_or_skip() else {
+        return;
+    };
+    let (mut eng, old) = velocity_patch(&fw);
+    let with_waves = |waves: [u16; 2]| {
+        let mut words = old;
+        for (word, wave) in words[0x27..].iter_mut().zip(waves) {
+            *word = (*word & 0xFF00) | wave;
+        }
+        words
+    };
+    let waves = |eng: &SunboxEngine| {
+        [eng.bus.dsp.prog_ram[0x02D0], eng.bus.dsp.prog_ram[0x02D1]].map(|p| (p >> 8) - 4)
+    };
+
+    // The later edit adds to the one that is still waiting.
+    let [loaded, first, second] = [[30, 31], [200, 31], [200, 251]].map(with_waves);
+    eng.send_sysex_single_patch_live(0, &loaded);
+    assert!(eng.edit_single(&SingleEdit::between(&loaded, &first)));
+    assert!(eng.edit_single(&SingleEdit::between(&first, &second)));
+    run(&mut eng, 8_820);
+    assert_eq!(waves(&eng), [200, 251]);
+
+    // A preset replaces the edit that is still waiting.
+    assert!(eng.edit_single(&SingleEdit::between(&second, &first)));
+    eng.send_sysex_single_patch_live(0, &loaded);
+    run(&mut eng, 8_820);
+    assert_eq!(waves(&eng), [30, 31]);
 }
 
 #[test]
