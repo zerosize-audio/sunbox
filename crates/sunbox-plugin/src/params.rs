@@ -1,6 +1,6 @@
 //! DAW-automatable parameters and `#[persist]` project state for Sunbox.
 //!
-//! Every exposed parameter maps 1:1 to a verified synth OS v2.02 MIDI CC (`docs/SYSEX_MAP.md`),
+//! Every exposed parameter maps 1:1 to a verified synth OS v2.02 MIDI CC,
 //! so host automation and UI edits always travel through the running PIC17C44 firmware's real
 //! MIDI USART RX handler (`0x5D07..=0x5D86`) and update the emulated hardware CV muxes and DSP.
 
@@ -10,47 +10,9 @@ use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 use serde::{Deserialize, Serialize};
 
+use crate::init_patch;
 use crate::patch_model::{MultiPatch, SingleDeepParams, pack_single_words};
 use crate::scale;
-
-/// Canonical 64-word Init Single defaults verified from synth OS v2.02 (`0x2D00..=0x2D3F`).
-#[must_use]
-pub const fn init_single_words() -> [u16; 64] {
-    let mut w = [0u16; 64];
-    w[0x00] = 0x0100; // VCO1 Oct 16', RCO1 Fine 0
-    w[0x01] = 0x0101; // VCO2 Oct 16', RCO2 Fine +1
-    w[0x02] = 0x0050; // Bank 1, RCO1/2 Oct 0, Poly Cycle
-    w[0x04] = 0x0074; // VC1PW
-    w[0x05] = 0x0074; // VC2PW
-    w[0x06] = 0x00FF; // VC1LV
-    w[0x07] = 0x00FF; // VC2LV
-    w[0x09] = 0x00FF; // RC1LV
-    w[0x0A] = 0x00FF; // RC2LV
-    w[0x0C] = 0x0080; // E1DEC
-    w[0x0D] = 0x0080; // E1SUS
-    w[0x10] = 0x00FF; // E2DEC
-    w[0x11] = 0x00FF; // E2SUS
-    w[0x13] = 0x0090; // CUTOF
-    w[0x18] = 0x0050; // FEAMT
-    w[0x1A] = 0x00FF; // VEAMT
-    w[0x1E] = 0x0080; // KYTRC
-    w[0x20] = 0x0F00; // Latch 0x42..0x43 (Poles 1..4 LP)
-    w[0x24] = 0xFFFF; // Latch 0x4A..0x4B (Routing 1..4 Off)
-    w[0x27] = 0x0002; // RCO1 Wave 2
-    w[0x28] = 0x0002; // RCO2 Wave 2
-    w[0x2A] = 0xFFFF; // LFO 1/2 Delay 0 (inverted)
-    w[0x2B] = 0x0080; // LFO 1 Speed
-    w[0x2C] = 0x0080; // LFO 2 Speed
-    w[0x35] = 0x00FF; // Out Mix
-    // "Init Single " (12 ASCII bytes big-endian per word)
-    w[0x3A] = 0x496E; // "In"
-    w[0x3B] = 0x6974; // "it"
-    w[0x3C] = 0x2053; // " S"
-    w[0x3D] = 0x696E; // "in"
-    w[0x3E] = 0x676C; // "gl"
-    w[0x3F] = 0x6520; // "e "
-    w
-}
 
 /// Complete DAW-persisted patch state (`#[persist = "patch"]`) so DAW project save/reload
 /// preserves active program index, name, discrete voice switches, deep Single parameters,
@@ -63,7 +25,8 @@ pub struct PersistedPatch {
     pub program: u8,
     /// Human-readable 12-char patch name.
     pub name: String,
-    /// Full 64-word Single patch buffer (`0x8300..0x831F`, `0x8400..0x841F`).
+    /// Full 64-word Single patch buffer (`0x8300..0x831F`, `0x8400..0x841F`). Empty in a new
+    /// patch made before an OS was known; see [`Self::adopt_init_patch`].
     pub words: Vec<u16>,
     /// Discrete voice switches sent via CC 88.
     pub vco1_saw: bool,
@@ -105,7 +68,11 @@ impl Default for PersistedPatch {
         Self {
             program: 0,
             name: "Init Single".to_owned(),
-            words: init_single_words().to_vec(),
+            words: if init_patch::is_known() {
+                init_patch::single().to_vec()
+            } else {
+                Vec::new()
+            },
             vco1_saw: true,
             vco1_pulse: false,
             vco2_saw: true,
@@ -143,6 +110,16 @@ const LATCH_UNMODELED_BITS: [u16; 5] = [0xE000, 0x00C0, 0x0040, 0x0000, 0x0070];
 const SWITCH_REV: u8 = 3;
 
 impl PersistedPatch {
+    /// Starts a patch that was made without an OS from the OS's own initial patches, once there
+    /// is one. Returns whether it did.
+    pub fn adopt_init_patch(&mut self) -> bool {
+        let adopt = self.words.is_empty() && init_patch::is_known();
+        if adopt {
+            *self = Self::default();
+        }
+        adopt
+    }
+
     /// Fills in the switches that older saved states lack from the patch words they contain.
     pub fn upgrade(&mut self) {
         if self.switch_rev >= SWITCH_REV {
@@ -169,7 +146,7 @@ impl PersistedPatch {
 
     #[must_use]
     pub fn words_array(&self) -> [u16; 64] {
-        let mut out = init_single_words();
+        let mut out = init_patch::single();
         for (dst, &src) in out.iter_mut().zip(self.words.iter()) {
             *dst = src;
         }
@@ -218,7 +195,9 @@ impl PersistedPatch {
             }
         }
 
-        self.words = packed.to_vec();
+        if !self.words.is_empty() || init_patch::is_known() {
+            self.words = packed.to_vec();
+        }
         packed
     }
 
@@ -430,7 +409,7 @@ pub const PARAM_CC: [u8; NUM_CC_PARAMS] = [
 /// MIDI CC numbers of the 5 extra routing & pan parameters (`extra_cc_params`).
 pub const EXTRA_PARAM_CC: [u8; 5] = [40, 41, 42, 43, 10];
 
-/// Default (`Init Single`) 7-bit MIDI CC values matching `init_single_words()`.
+/// Default (`Init Single`) 7-bit MIDI CC values, the knobs' positions in a new patch.
 pub const PARAM_DEFAULTS: [i32; NUM_CC_PARAMS] = [
     72,  // 0: Cutoff (0x90 >> 1)
     0,   // 1: Resonance
@@ -735,7 +714,7 @@ mod tests {
 
     #[test]
     fn envelope_polarity_and_noise_colour_edit_only_their_own_bits() {
-        let words = init_single_words();
+        let words = init_patch::single();
         let inverted = repack(&words, |p, _| p.env1_invert = true);
         assert_eq!(inverted[0x21] ^ words[0x21], 0x8000);
         let restart = repack(&words, |p, _| p.vco1_restart = true);
@@ -747,7 +726,7 @@ mod tests {
 
     #[test]
     fn states_saved_before_the_new_switches_take_them_from_their_words() {
-        let mut words = init_single_words();
+        let mut words = init_patch::single();
         words[0x21] |= 0x8000;
         words[0x22] |= 0x0080;
         words[0x24] &= !0x0080;
@@ -768,6 +747,50 @@ mod tests {
         assert!(loaded.env1_invert && loaded.vco1_restart && !loaded.noise_pink);
         assert!(loaded.vco1_saw && !loaded.vco1_pulse);
         assert_eq!(loaded.deep.rco1_loop_range, 0x3F);
+    }
+
+    #[test]
+    fn a_patch_made_without_an_os_takes_the_initial_patch_of_the_first_one() {
+        let mut patch = PersistedPatch {
+            words: Vec::new(),
+            deep: SingleDeepParams::from_words(&[0; 64]),
+            ..PersistedPatch::default()
+        };
+        patch.pack_words(&PARAM_DEFAULTS, &[0; 5]);
+        if init_patch::is_known() {
+            let mut fresh = PersistedPatch {
+                words: Vec::new(),
+                ..PersistedPatch::default()
+            };
+            assert!(fresh.adopt_init_patch());
+            assert_eq!(fresh, PersistedPatch::default());
+            assert!(!fresh.adopt_init_patch(), "only once");
+        } else {
+            assert!(patch.words.is_empty(), "still waiting for an OS");
+            assert!(!patch.adopt_init_patch());
+        }
+    }
+
+    #[test]
+    fn a_new_patch_is_the_initial_patch_of_the_os() {
+        if !init_patch::is_known() {
+            eprintln!("skipping: no local SUNOS_202.MID");
+            return;
+        }
+        // What the plugin assumes before an OS is known has to agree with the OS.
+        let words = init_patch::single();
+        let mut unpacked = PersistedPatch::default();
+        unpacked.unpack_from_words(&words);
+        assert_eq!(unpacked, PersistedPatch::default());
+        let (cc, extra) = crate::engine::extract_ccs_from_words(&words);
+        assert_eq!(repack(&words, |_, _| {}), words);
+        let differing: Vec<_> = (0..NUM_CC_PARAMS)
+            .filter(|&i| cc[i] != PARAM_DEFAULTS[i])
+            .collect();
+        // The two LFO speed knobs start a little faster than the OS's patch.
+        assert_eq!((differing, extra), (vec![32, 34], [0; 5]));
+        let multi = init_patch::multi();
+        assert_eq!(MultiPatch::from_words(0, &multi).to_words(), multi);
     }
 
     #[test]

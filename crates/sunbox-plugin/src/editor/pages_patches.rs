@@ -1,6 +1,6 @@
 //! `PATCHES` tab: 256 Single Presets (Bank A 001–128 + Bank B 129–256) with search filter,
 //! 12-char Patch Name, Store/Revert/Init, `.mid`/`.syx` Import, `.syx` Export, AND full 128-slot 8-Part
-//! Multi Preset Editor (`docs/SYSEX_MAP.md` §4 & §4.1).
+//! Multi Preset Editor.
 
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;

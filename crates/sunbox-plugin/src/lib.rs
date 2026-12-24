@@ -6,6 +6,7 @@ pub mod analyzer;
 pub mod bg3d;
 pub mod editor;
 pub mod engine;
+pub mod init_patch;
 pub mod os_files;
 pub mod params;
 pub mod patch_model;
@@ -45,6 +46,7 @@ pub struct SunboxPlugin {
 impl Default for SunboxPlugin {
     fn default() -> Self {
         let loaded_settings = settings::load();
+        init_patch::load(&loaded_settings);
         let params = Arc::new(SunboxParams::default());
         let worker = EngineWorker::spawn(loaded_settings);
         let last_cc_values = params.snapshot_cc_values();
@@ -164,6 +166,7 @@ impl Plugin for SunboxPlugin {
                     .persisted_patch
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                patch.adopt_init_patch();
                 patch.upgrade();
                 patch.clone()
             };

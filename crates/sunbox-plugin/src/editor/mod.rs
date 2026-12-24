@@ -302,6 +302,17 @@ impl EditorUi {
             self.notice = Some(msg);
         }
 
+        // The first OS has just been loaded into a new project.
+        if self
+            .params
+            .persisted_patch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .adopt_init_patch()
+        {
+            self.patch_name_buf = PersistedPatch::default().name;
+        }
+
         let rev = self.shared.preset_revision.load(Ordering::Acquire);
         if rev == self.last_preset_revision {
             return;

@@ -1,5 +1,5 @@
 //! Complete synth OS v2.02 Single (`64 × u16`) and Multi (`34 × u16`) binary patch
-//! encoders/decoders and canonical hardware display tables (`docs/SYSEX_MAP.md` §4–§5).
+//! encoders/decoders and canonical hardware display tables.
 //!
 //! Every Single and Multi field packs directly into the exact 16-bit external bus words read
 //! by the unmodified PIC17C44 firmware (`0x48E5` Load Single / `0x49AE` Load Multi).
@@ -12,42 +12,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::params::{NUM_CC_PARAMS, init_single_words};
-
-/// Canonical 34-word `Init Multi` verified from synth OS v2.02 (`0x2E40..=0x2E61`).
-#[must_use]
-pub const fn init_multi_words() -> [u16; 34] {
-    let mut m = [0u16; 34];
-    m[0x00] = 0x0100;
-    m[0x01] = 0x0302;
-    m[0x02] = 0x0504;
-    m[0x03] = 0x0706;
-    m[0x04] = 0x3210;
-    m[0x05] = 0x7654;
-    m[0x06] = 0x3210;
-    m[0x07] = 0x7654;
-    m[0x08] = 0xFFFF;
-    m[0x09] = 0xFFFF;
-    m[0x0A] = 0xFFFF;
-    m[0x0B] = 0xFFFF;
-    m[0x0C] = 0xFF00;
-    m[0x17] = 0x60A0;
-    m[0x18] = 0x60A0;
-    m[0x19] = 0x60A0;
-    m[0x1A] = 0x60A0;
-    m[0x1B] = 0x0003;
-    // "Init Multi  "
-    m[0x1C] = 0x496E;
-    m[0x1D] = 0x6974;
-    m[0x1E] = 0x204D;
-    m[0x1F] = 0x756C;
-    m[0x20] = 0x7469;
-    m[0x21] = 0x2020;
-    m
-}
+use crate::init_patch;
+use crate::params::NUM_CC_PARAMS;
 
 /// All 32 hardware CV destinations targeted by the Velocity & MIDI Controller Matrices
-/// (`docs/ARCHITECTURE.md` §7.1 / `0x2526`).
+/// (`0x2526`).
 pub const CV_DEST_NAMES: [&str; 32] = [
     "00 VC1PI", "01 VC2PI", "02 RC1PI", "03 RC2PI", "04 VC1PW", "05 VC2PW", "06 VC1LV", "07 VC2LV",
     "08 NOILV", "09 RC1LV", "10 RC2LV", "11 E1ATT", "12 E1DEC", "13 E1SUS", "14 E1REL", "15 E2ATT",
@@ -156,7 +125,7 @@ pub struct CtrlModSlot {
 }
 
 /// Deep (non-CC or extended-range) Single patch parameters packed into the 64-word hardware
-/// Single Patch (`docs/SYSEX_MAP.md` §4).
+/// Single Patch.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -189,7 +158,7 @@ pub struct SingleDeepParams {
 
 impl Default for SingleDeepParams {
     fn default() -> Self {
-        Self::from_words(&init_single_words())
+        Self::from_words(&init_patch::single())
     }
 }
 
@@ -547,7 +516,7 @@ pub fn encode_ascii_name(name: &str, out: &mut [u16]) {
     }
 }
 
-/// One of the 8 Parts in a Sunbox Multi Preset (`docs/SYSEX_MAP.md` §4.1).
+/// One of the 8 Parts in a Sunbox Multi Preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MultiPart {
@@ -592,7 +561,7 @@ pub struct MultiPatch {
 
 impl Default for MultiPatch {
     fn default() -> Self {
-        Self::from_words(0, &init_multi_words())
+        Self::from_words(0, &init_patch::multi())
     }
 }
 
@@ -658,7 +627,7 @@ impl MultiPatch {
     /// Packs this 8-Part Multi Preset into the exact 34-word hardware Multi binary layout.
     #[must_use]
     pub fn to_words(&self) -> [u16; 34] {
-        let mut m = init_multi_words();
+        let mut m = init_patch::multi();
         for i in 0..4 {
             let p0 = self.parts[i * 2].single_program;
             let p1 = self.parts[i * 2 + 1].single_program;
@@ -750,7 +719,7 @@ mod tests {
 
         let routing = [[1, 3, 5, 5], [2, 0, 7, 6], [0, 0, 0, 0], [4, 8, 6, 8]];
         let words = pack_single_words(
-            &init_single_words(),
+            &init_patch::single(),
             &PARAM_DEFAULTS,
             &[80, 40, 0, 100, 12],
             true,

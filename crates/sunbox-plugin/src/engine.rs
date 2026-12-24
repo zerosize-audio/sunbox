@@ -11,11 +11,9 @@ use crossbeam_queue::ArrayQueue;
 use rtrb::{Consumer, Producer, RingBuffer};
 use sunbox_core::{FirmwareImage, SunboxEngine};
 
+use crate::init_patch;
 use crate::os_files::{self, PresetBank};
-use crate::params::{
-    EXTRA_PARAM_CC, NUM_CC_PARAMS, PARAM_CC, PARAM_DEFAULTS, PersistedPatch, init_single_words,
-};
-use crate::patch_model::init_multi_words;
+use crate::params::{EXTRA_PARAM_CC, NUM_CC_PARAMS, PARAM_CC, PARAM_DEFAULTS, PersistedPatch};
 use crate::resampler::NATIVE_SAMPLE_RATE;
 use crate::settings::Settings;
 
@@ -297,12 +295,12 @@ impl Shared {
             os_path: Mutex::new(settings.firmware_path.clone()),
             last_error: Mutex::new(None),
             patch_name: Mutex::new("Init Single".to_owned()),
-            patch_words: Mutex::new(init_single_words()),
-            reference_words: Mutex::new(init_single_words()),
-            loaded_preset_words: Mutex::new(init_single_words()),
+            patch_words: Mutex::new(init_patch::single()),
+            reference_words: Mutex::new(init_patch::single()),
+            loaded_preset_words: Mutex::new(init_patch::single()),
             preset_revision: AtomicU64::new(0),
             preset_names: Mutex::new(names),
-            multi_presets: Mutex::new(vec![init_multi_words(); os_files::NUM_MULTIS]),
+            multi_presets: Mutex::new(vec![init_patch::multi(); os_files::NUM_MULTIS]),
             wave_preview: Mutex::new(WavePreviewSnapshot::default()),
             wave_rom_notice: Mutex::new(None),
             stored_cc: Mutex::new(PARAM_DEFAULTS),
@@ -635,7 +633,7 @@ fn worker_loop(
                         .unwrap_or_else(PoisonError::into_inner) = Some(notice);
                 }
                 Control::InitPatch => {
-                    let init_w = init_single_words();
+                    let init_w = init_patch::single();
                     loaded_cc.track(&init_w);
                     if engine.is_booted() {
                         engine.send_sysex_single_patch_live(0, &init_w);
@@ -912,6 +910,7 @@ fn boot_firmware_from_path(
     let desc = image.description.clone();
     match engine.load_firmware(&image) {
         Ok(report) => {
+            init_patch::remember(&image);
             *shared
                 .os_description
                 .lock()
@@ -1491,8 +1490,8 @@ mod tests {
             return;
         };
         let mut bank = PresetBank {
-            singles: vec![init_single_words(); 256],
-            multis: vec![init_multi_words(); 128],
+            singles: vec![init_patch::single(); 256],
+            multis: vec![init_patch::multi(); 128],
         };
         for (i, words) in bank.singles.iter_mut().enumerate() {
             words[0x13] = (i as u16) | 1; // odd cutoff: not reachable with a 7-bit CC
