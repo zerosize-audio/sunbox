@@ -1,23 +1,21 @@
 //! Sunbox VCO 1 & VCO 2 on the CB-SPMP v3 oscillator (`cb-spmp`, referenced through Cargo).
 //!
-//! `cb-spmp` describes the continuous waveform of a tick exactly: a phase polynomial, and the
-//! times at which the phase wraps or is reset. A VCO here draws that waveform on a [`Canvas`] as
-//! a smooth curve plus corners at their exact times.
-//!
-//! The VCOs are not ideal: the ramp takes time to fall back, its threshold is a little noisy and
-//! the pitch drifts slowly ([`Circuit`]).
+//! The oscillator is the library's [`AnalogCore`]: a ramp that takes time to fall back, with a
+//! slightly noisy threshold, hard sync, and slow pitch [`Drift`] on top ([`Circuit`]). For every
+//! tick it gives the phase as polynomials between exact event times. Sunbox draws them on a
+//! [`Canvas`] as a smooth curve plus corners at those times.
 //!
 //! In a voice the canvas is the [`Excitation`] of the filter, which runs on the continuous
 //! waveform itself. Nothing is band-limited before the filter; one projection behind the VCA
 //! does it for the whole voice. The other canvas is the crate's own 16 Legendre moments per
 //! tick, which [`SpmpKernel`] filters, for listening to a VCO alone.
 //!
-//! The crate's `AnalogCore` is the reference for every tick in the tests.
+//! The library's own projection of the core is the reference for the drawing in the tests.
 
 use std::sync::OnceLock;
 
-use cb_spmp::analog::Drift;
-use cb_spmp::exact::{MOMENTS, Moments, RING_TICKS, V3Filter};
+use cb_spmp::analog::{AnalogCore, CoreParams, Drift, Segment};
+use cb_spmp::exact::{MOMENTS, Moments, PhasePoly, RING_TICKS, V3Filter};
 use cb_spmp::simd::ring_dot;
 use exco::{Edge, Excitation};
 
@@ -175,72 +173,70 @@ impl Circuit {
     };
 }
 
-/// Most stretches in a tick: the fastest VCO wraps once in three ticks, and so does its leader.
-const MOST: usize = 12;
-
 /// A stretch of the tick, up to `until`, on which the core phase is `c0 + c1 u + c2 u²`.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct Stretch {
     until: f64,
     c: [f64; 3],
 }
 
-/// A short list on the stack; what does not fit is dropped.
-#[derive(Debug, Clone, Copy)]
-pub struct Few<T, const N: usize> {
-    items: [T; N],
+impl Stretch {
+    /// `curve` is the drive's `c2`, the same on every stretch of a tick.
+    #[inline]
+    fn new(segment: &Segment, curve: f64) -> Self {
+        let c = if segment.flyback {
+            // the drive's curvature stays in, bent back so that both ends are exact: too small to
+            // hear over a reset, and corners then describe the whole waveform
+            let slope = segment.poly.c[1] * segment.poly.inv_l - curve * (segment.a + segment.b);
+            [
+                segment.poly.c[0] - (curve * segment.a + slope) * segment.a,
+                slope,
+                curve,
+            ]
+        } else {
+            [segment.poly.c[0], segment.poly.c[1], curve]
+        };
+        Self {
+            until: segment.b,
+            c,
+        }
+    }
+}
+
+/// The times at which a VCO wrapped during a tick: a hard-sync follower's resets.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SyncTick {
+    // the fastest VCO wraps once in three ticks
+    times: [f64; 3],
     len: usize,
 }
 
-impl<T: Copy + Default, const N: usize> Default for Few<T, N> {
-    fn default() -> Self {
-        Self {
-            items: [T::default(); N],
-            len: 0,
-        }
-    }
-}
-
-impl<T: Copy, const N: usize> Few<T, N> {
+impl SyncTick {
     #[inline]
-    fn push(&mut self, item: T) {
-        if let Some(slot) = self.items.get_mut(self.len) {
-            *slot = item;
+    fn push(&mut self, time: f64) {
+        if let Some(slot) = self.times.get_mut(self.len) {
+            *slot = time;
             self.len += 1;
         }
     }
-}
 
-impl<T, const N: usize> std::ops::Deref for Few<T, N> {
-    type Target = [T];
     #[inline]
-    fn deref(&self) -> &[T] {
-        &self.items[..self.len]
+    fn times(&self) -> &[f64] {
+        &self.times[..self.len]
     }
 }
 
-/// The times at which a VCO wrapped during a tick, `0 < u <= 1`: a hard-sync follower's resets.
-pub type SyncTick = Few<f64, 4>;
-
-/// One Sunbox analog VCO, rendered by CB-SPMP.
+/// One Sunbox analog VCO: the library's [`AnalogCore`], drawn on a [`Canvas`].
 #[derive(Clone)]
 pub struct SpmpVco {
-    /// Phase of the core: `0..=1`, from the bottom of the ramp to the threshold.
-    phase: f64,
-    /// Where this cycle's ramp ends.
-    threshold: f64,
-    /// Ticks until the ramp is back at 0, while it falls.
-    falling: f64,
+    core: AnalogCore,
     circuit: Circuit,
-    /// Duration of a full reset in ticks.
-    reset_ticks: f64,
     drift: Drift,
     /// Seconds of drift so far, and the frequency factor it gives.
     drift_time: f64,
     drift_ratio: f64,
     /// Host samples until the drift is looked up again.
     drift_wait: u32,
-    rng: u64,
     /// Cycles per 2x tick at the end of the last host sample; `None` before the first one.
     rate: Option<f64>,
     /// Pulse width at the end of the last host sample; `None` before the first one.
@@ -255,6 +251,9 @@ pub struct SpmpVco {
     pub sense_pulse: bool,
     /// The last host sample's two ticks, for a hard-sync follower.
     pub sync_out: [SyncTick; 2],
+    /// The last tick ended in a wrap. The library leaves out a pulse at the very end of a tick, so
+    /// followers get it at the start of the next one.
+    late_wrap: bool,
 }
 
 impl SpmpVco {
@@ -262,16 +261,18 @@ impl SpmpVco {
     #[must_use]
     pub fn new(host_sample_rate_hz: f64, circuit: Circuit, seed: u64) -> Self {
         let mut vco = Self {
-            phase: 0.0,
-            threshold: 1.0,
-            falling: 0.0,
+            core: AnalogCore::new(
+                CoreParams {
+                    jitter: circuit.jitter,
+                    ..CoreParams::IDEAL
+                },
+                seed,
+            ),
             circuit,
-            reset_ticks: 0.0,
             drift: Drift::new(seed, circuit.drift_cents),
             drift_time: 0.0,
             drift_ratio: 1.0,
             drift_wait: 0,
-            rng: seed | 1,
             rate: None,
             duty: None,
             tick_s: 0.0,
@@ -279,8 +280,8 @@ impl SpmpVco {
             raw_pulse: 0.0,
             sense_pulse: false,
             sync_out: [SyncTick::default(); 2],
+            late_wrap: false,
         };
-        vco.threshold = vco.next_threshold();
         vco.set_host_sample_rate(host_sample_rate_hz);
         vco
     }
@@ -288,22 +289,8 @@ impl SpmpVco {
     /// Sets the 2x tick duration for a new host sample rate.
     pub fn set_host_sample_rate(&mut self, host_sample_rate_hz: f64) {
         self.tick_s = 1.0 / (host_sample_rate_hz * 2.0).max(16_000.0);
-        self.reset_ticks = self.circuit.reset_s / self.tick_s;
+        self.core.params.reset_ticks = self.circuit.reset_s / self.tick_s;
         self.rate = None;
-    }
-
-    /// Same generator as the library's `AnalogCore`, against which the tests hold this one.
-    #[inline]
-    #[allow(clippy::cast_precision_loss)]
-    fn next_threshold(&mut self) -> f64 {
-        if self.circuit.jitter <= 0.0 {
-            return 1.0;
-        }
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        let r = (self.rng >> 11) as f64 / (1u64 << 52) as f64 - 1.0;
-        self.circuit.jitter.mul_add(-(1.0 + r), 1.0)
     }
 
     /// The rate, in cycles per tick, that the ramp has to rise at for `hz`: faster than the
@@ -321,7 +308,7 @@ impl SpmpVco {
             self.drift_wait -= 1;
         }
         let rate = (hz * self.drift_ratio).clamp(8.0, 22_000.0) * self.tick_s;
-        let reset = self.reset_ticks * (1.0 - self.circuit.jitter);
+        let reset = self.core.params.reset_ticks * (1.0 - self.circuit.jitter);
         rate / (1.0 - (rate * reset).min(0.5))
     }
 
@@ -330,8 +317,13 @@ impl SpmpVco {
 
     /// Jumps to `phase` (`[0, 1)` cycles).
     pub fn set_phase(&mut self, phase: f64) {
-        self.phase = phase;
-        self.falling = 0.0;
+        // the library's core only moves by being driven: first out of a reset, then to the phase
+        while self.core.segments.last().is_some_and(|s| s.flyback) && self.core.phase() > 0.0 {
+            self.core.tick(&[line(0.0, 0.0)], &[]);
+        }
+        let way = phase.max(1e-9) - self.core.phase();
+        self.core
+            .tick(&[line(way / (1.0 - self.circuit.jitter), 0.0)], &[]);
     }
 
     /// Advances one host sample (two ticks) and adds this VCO's waveforms, scaled by `gain`,
@@ -396,122 +388,68 @@ impl SpmpVco {
         pulse_gain: f64,
         canvas: &mut C,
     ) -> f64 {
-        let (path, wraps) = self.run_core(rate, leader.map_or(&[], |l| l));
+        /// Just after the start of a tick.
+        const LATE: f64 = 1e-12;
+        let curve = 0.5 * (rate[1] - rate[0]);
+        self.core
+            .tick(&[line(rate[0], curve)], leader.map_or(&[], SyncTick::times));
+        let mut wraps = SyncTick::default();
+        if std::mem::take(&mut self.late_wrap) {
+            wraps.push(LATE);
+        }
+        for &(time, _) in &self.core.wraps {
+            if time < 1.0 {
+                wraps.push(time);
+            } else {
+                self.late_wrap = true;
+            }
+        }
         self.sync_out[index] = wraps;
+
+        let curve = curve * (1.0 - self.circuit.jitter);
+        let path = self.core.segments.iter().map(|s| Stretch::new(s, curve));
         let mut saw = Tap::new(canvas, saw_gain);
-        draw_saw(&mut saw, &path);
+        draw_saw(&mut saw, path.clone());
         let saw_mean = saw.mean;
         if self.sense_pulse || pulse_gain != 0.0 {
             let mut pulse = Tap::new(canvas, pulse_gain);
-            draw_pulse(&mut pulse, &path, duty);
+            draw_pulse(&mut pulse, path, duty);
             if self.sense_pulse {
                 self.raw_pulse += 0.5 * pulse.mean;
             }
         }
         saw_mean
     }
+}
 
-    /// Moves the core by one tick, resetting at the `sync` times too. Returns its phase over the
-    /// tick and the times at which it reached its threshold.
-    #[inline]
-    fn run_core(&mut self, rate: [f64; 2], sync: &[f64]) -> (Few<Stretch, MOST>, SyncTick) {
-        let steady = 1.0 - self.circuit.jitter;
-        let (w, c) = (rate[0] * steady, 0.5 * (rate[1] - rate[0]) * steady);
-        let at = |u: f64| (c * u + w) * u;
-        let mut path = Few::default();
-        let mut wraps = SyncTick::default();
-        let mut sync = sync;
-        let mut from = 0.0;
-        while from < 1.0 {
-            if self.falling > 0.0 {
-                let until = (from + self.falling).min(1.0);
-                let len = until - from;
-                self.falling = if until < 1.0 { 0.0 } else { self.falling - len };
-                let slope = -1.0 / self.reset_ticks;
-                // the drive's curvature stays in, bent back so that both ends are exact: too
-                // small to hear over a reset, and corners then describe the whole waveform
-                let c1 = slope - c * (from + until);
-                path.push(Stretch {
-                    until,
-                    c: [self.phase - (c * from + c1) * from, c1, c],
-                });
-                self.phase = if self.falling > 0.0 {
-                    slope.mul_add(len, self.phase)
-                } else {
-                    0.0
-                };
-                // the switch is already closed for a pulse that comes now
-                while let [u, rest @ ..] = sync
-                    && *u < until
-                {
-                    sync = rest;
-                }
-                from = until;
-                continue;
-            }
-            let offset = self.phase - at(from);
-            let stop = sync.first().copied().unwrap_or(1.0);
-            let end = offset + at(stop);
-            let wrapped = end >= self.threshold;
-            let mut synced = false;
-            let until = if wrapped {
-                rising_root(offset - self.threshold, w, c).clamp(from, stop)
-            } else {
-                stop
-            };
-            path.push(Stretch {
-                until,
-                c: [offset, w, c],
-            });
-            if wrapped {
-                wraps.push(until);
-                self.phase = self.threshold;
-                self.threshold = self.next_threshold();
-            } else {
-                self.phase = end;
-            }
-            if let [u, rest @ ..] = sync
-                && *u <= until
-            {
-                sync = rest;
-                synced = true;
-            }
-            if wrapped || synced {
-                self.falling = self.reset_ticks * self.phase;
-                if self.falling <= 0.0 {
-                    self.phase = 0.0;
-                }
-            }
-            from = until;
-        }
-        (path, wraps)
-    }
+/// A drive over one tick: `rate u + curve u²` cycles.
+#[inline]
+fn line(rate: f64, curve: f64) -> PhasePoly {
+    PhasePoly::unit([0.0, rate, curve, 0.0, 0.0, 0.0, 0.0, 0.0])
 }
 
 /// Draws the ramp, `2 phase − 1`.
 #[inline]
-fn draw_saw<C: Canvas>(out: &mut Tap<C>, path: &[Stretch]) {
-    out.curve([
-        2.0 * path[0].c[0] - 1.0,
-        2.0 * path[0].c[1],
-        2.0 * path[0].c[2],
-    ]);
-    for pair in path.windows(2) {
-        let (u, bend) = (pair[0].until, pair[1].c[1] - pair[0].c[1]);
-        let jump = bend.mul_add(u, pair[1].c[0] - pair[0].c[0]);
-        if u < 1.0 {
-            out.corner(u, 2.0 * jump, 2.0 * bend);
-        }
+fn draw_saw<C: Canvas>(out: &mut Tap<C>, mut path: impl Iterator<Item = Stretch>) {
+    let Some(mut last) = path.next() else {
+        return;
+    };
+    out.curve([2.0 * last.c[0] - 1.0, 2.0 * last.c[1], 2.0 * last.c[2]]);
+    for next in path {
+        let (u, bend) = (last.until, next.c[1] - last.c[1]);
+        let jump = bend.mul_add(u, next.c[0] - last.c[0]);
+        out.corner(u, 2.0 * jump, 2.0 * bend);
+        last = next;
     }
 }
 
 /// Draws a `±1` pulse, high while the core's phase is below a duty that ramps across the tick.
 #[inline]
-fn draw_pulse<C: Canvas>(out: &mut Tap<C>, path: &[Stretch], duty: [f64; 2]) {
+fn draw_pulse<C: Canvas>(out: &mut Tap<C>, path: impl Iterator<Item = Stretch>, duty: [f64; 2]) {
     let slew = duty[1] - duty[0];
     let mut level = f64::NAN;
     let mut from = 0.0;
-    for &Stretch {
+    for Stretch {
         until,
         c: [p, w, c],
     } in path
@@ -542,13 +480,6 @@ fn draw_pulse<C: Canvas>(out: &mut Tap<C>, path: &[Stretch], duty: [f64; 2]) {
         }
         from = until;
     }
-}
-
-/// Root in `[0, 1]` of `a + b u + c u²`, rising through zero on the tick (`a ≤ 0`).
-#[inline]
-fn rising_root(a: f64, b: f64, c: f64) -> f64 {
-    let disc = b.mul_add(b, -4.0 * a * c).max(0.0);
-    (-2.0 * a / (b + disc.sqrt())).clamp(0.0, 1.0)
 }
 
 /// Adds the exact moments of a corner at `u`: a step of `jump` and a ramp of slope `bend`, held to
@@ -595,8 +526,7 @@ fn add_corner(mu: &mut Moments, u: f64, jump: f64, bend: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cb_spmp::analog::{AnalogCore, CoreParams, CoreWave};
-    use cb_spmp::exact::PhasePoly;
+    use cb_spmp::analog::CoreWave;
     use std::f64::consts::{PI, TAU};
 
     const SR: f64 = 44_100.0;
@@ -782,7 +712,7 @@ mod tests {
             let duties = [duty0, 0.5 * (duty0 + duty1), duty1];
             for k in 0..2 {
                 let drive = line(0.0, ramp[k], 0.5 * (ramp[k + 1] - ramp[k]));
-                core.tick(&[drive], sync.map_or(&[], |s| &s[k]));
+                core.tick(&[drive], sync.map_or(&[], |s| s[k].times()));
                 let wave = if saw {
                     CoreWave::Saw
                 } else {
@@ -800,7 +730,7 @@ mod tests {
                     );
                 }
             }
-            let phase_err = (core.phase() - vco.phase).abs();
+            let phase_err = (core.phase() - vco.core.phase()).abs();
             assert!(phase_err < 1e-9, "sample {i}: phase off by {phase_err:e}");
         }
     }
@@ -845,7 +775,7 @@ mod tests {
             let mut cycles = 0;
             for _ in 0..441_000 {
                 vco.step_host(hz, 0.5, true, false, None, 1.0, &mut SILENT_PAIR.clone());
-                cycles += vco.sync_out[0].len() + vco.sync_out[1].len();
+                cycles += vco.sync_out[0].len + vco.sync_out[1].len;
             }
             assert!(
                 (cycles as f64 / 10.0 - hz).abs() < 0.3,
