@@ -169,11 +169,19 @@ impl PersistedPatch {
         let mut unedited = Self::default();
         unedited.unpack_from_words(&base);
         let (base_cc, base_extra) = crate::engine::extract_ccs_from_words(&base);
+        let renamed = self.name != unedited.name;
         let unedited = unedited.encode_fields(&base, &base_cc, &base_extra);
 
         for (i, word) in packed.iter_mut().enumerate() {
             match i {
                 LATCH_FIRST..=LATCH_LAST => {}
+                // The name is kept or replaced as a whole: a blank one shows as another name,
+                // whose letters are not in `base`.
+                0x3A..=0x3F => {
+                    if !renamed {
+                        *word = base[i];
+                    }
+                }
                 // 16-bit LFO speeds
                 0x2B | 0x2C => {
                     if *word == unedited[i] {
@@ -703,6 +711,23 @@ mod tests {
         let (mut cc, extra) = extract_ccs_from_words(words);
         edit(&mut patch, &mut cc);
         patch.pack_words(&cc, &extra)
+    }
+
+    #[test]
+    fn a_patch_without_a_name_can_be_given_any() {
+        let mut nameless = init_patch::single();
+        nameless[0x3A..].fill(0);
+        let (cc, extra) = crate::engine::extract_ccs_from_words(&nameless);
+        let mut patch = PersistedPatch::default();
+        patch.unpack_from_words(&nameless);
+        assert_eq!(patch.pack_words(&cc, &extra), nameless, "unedited");
+        // Shares letters with the name shown for it.
+        "Another".clone_into(&mut patch.name);
+        let words = patch.pack_words(&cc, &extra);
+        assert_eq!(
+            crate::patch_model::decode_ascii_name(&words[0x3A..]),
+            "Another"
+        );
     }
 
     #[test]
