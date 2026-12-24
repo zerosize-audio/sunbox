@@ -119,7 +119,7 @@ jobs:
           mkdir -p "dist/$dir"
           cp -R target/bundled/sunbox.{vst3,clap} LICENSE-MIT LICENSE-APACHE "dist/$dir/"
           cp ".github/install/${{ matrix.name }}.txt" "dist/$dir/INSTALL.txt"
-          curl -sSfL --retry 3 https://www.gnu.org/licenses/gpl-3.0.txt -o "dist/$dir/GPL-3.0.txt"
+          cp .github/install/GPL-3.0.txt "dist/$dir/"
           python3 .github/licenses.py "dist/$dir/THIRD-PARTY.txt"
           cd dist
           if [[ "$RUNNER_OS" == Windows ]]; then
