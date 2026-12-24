@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 
 pub use crate::vcf::FilterBank;
 use crate::vcf::{Cv, Vcf};
-use crate::vco::{SILENT_PAIR, SpmpVco};
+use crate::vco::{Circuit, SILENT_PAIR, SpmpVco};
 
 /// Number of analog voices.
 pub const NUM_VOICES: usize = 8;
@@ -516,8 +516,8 @@ impl AnalogVoice {
             taps_prev_voice: false,
             taps_noise: false,
             pan_cv: 128,
-            vco1: SpmpVco::new(sr),
-            vco2: SpmpVco::new(sr),
+            vco1: SpmpVco::new(sr, Circuit::SUNBOX, base_seed ^ 5),
+            vco2: SpmpVco::new(sr, Circuit::SUNBOX, base_seed ^ 6),
             env1: AnalogEnvelope::default(),
             env2: AnalogEnvelope::default(),
             vcf: Vcf::new_seeded(base_seed ^ 3, base_seed ^ 4, sr),

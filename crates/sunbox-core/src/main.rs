@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use sunbox_core::SunboxEngine;
 use sunbox_core::loader::{FirmwareImage, discover_local_firmware};
-use sunbox_core::vco::{SILENT_PAIR, SpmpKernel, SpmpVco};
+use sunbox_core::vco::{Circuit, SILENT_PAIR, SpmpKernel, SpmpVco};
 use sunbox_core::voice::{AnalogVoice, Feed};
 
 fn fnv1a_audio_hash(left: &[f32], right: &[f32]) -> u64 {
@@ -120,7 +120,10 @@ fn run_bench(voices: usize, seconds: f64, do_profile: bool) {
 /// Times the VCO section alone: 2 VCOs into 1 kernel, for `steps` samples.
 /// Returns the seconds taken and the summed output, which keeps the work from being optimized out.
 fn time_vcos(sample_rate_hz: f64, steps: usize) -> (f64, f64) {
-    let mut vcos = [SpmpVco::new(sample_rate_hz), SpmpVco::new(sample_rate_hz)];
+    let mut vcos = [
+        SpmpVco::new(sample_rate_hz, Circuit::SUNBOX, 1),
+        SpmpVco::new(sample_rate_hz, Circuit::SUNBOX, 2),
+    ];
     let mut kernel = SpmpKernel::default();
     let mut sink = 0.0;
     let start = Instant::now();

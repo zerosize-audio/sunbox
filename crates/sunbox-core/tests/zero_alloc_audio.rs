@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use sunbox_core::SunboxEngine;
 use sunbox_core::lfo::LfoCoProc;
 use sunbox_core::loader::{FirmwareImage, discover_local_firmware};
-use sunbox_core::vco::{SILENT_PAIR, SpmpKernel, SpmpVco};
+use sunbox_core::vco::{Circuit, SILENT_PAIR, SpmpKernel, SpmpVco};
 use sunbox_core::voice::{AnalogVoice, Feed, FilterBank};
 
 struct CountingAlloc;
@@ -43,8 +43,8 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 fn audio_hot_path_performs_zero_heap_allocations() {
     // 1. Always verify standalone SpmpVco (including wraps, PWM edges, hard sync),
     //    AnalogVoice, and LfoCoProc with zero allocations (even when firmware is absent in CI).
-    let mut vco1 = SpmpVco::new(44_100.0);
-    let mut vco2 = SpmpVco::new(44_100.0);
+    let mut vco1 = SpmpVco::new(44_100.0, Circuit::SUNBOX, 1);
+    let mut vco2 = SpmpVco::new(44_100.0, Circuit::SUNBOX, 1);
     let mut kernel = SpmpKernel::default();
     let mut cards = std::array::from_fn(|v| AnalogVoice::new(v, 44_100.0));
     let mut filters = FilterBank::new(&cards);
