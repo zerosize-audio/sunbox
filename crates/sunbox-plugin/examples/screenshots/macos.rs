@@ -30,9 +30,13 @@ use std::time::{Duration, Instant};
 
 use nih_plug_egui::egui::{self, ClippedPrimitive};
 use nih_plug_egui::egui_glow::{self, glow, glow::HasContext as _};
+use sunbox_plugin::banks::Place;
 use sunbox_plugin::editor::snapshot::SnapshotGui;
 use sunbox_plugin::engine::{Control, EngineStatus, EngineWorker, Shared};
+use sunbox_plugin::init_patch;
+use sunbox_plugin::os_files::PresetBank;
 use sunbox_plugin::params::SunboxParams;
+use sunbox_plugin::patch_model::encode_ascii_name;
 use sunbox_plugin::scale;
 use sunbox_plugin::settings::Settings;
 use zerosize_ui::Skin;
@@ -337,6 +341,46 @@ fn resolve_fw_path() -> PathBuf {
     panic!("Set SYNTH_FW_PATH=/path/to/SUNOS_202.MID (or place it in private-os/)");
 }
 
+/// A library of made-up banks, apart from the user's own.
+fn demo_library() -> Place {
+    let place = Place {
+        data: std::env::temp_dir().join("sunbox-screenshots"),
+        old_bank: None,
+    };
+    if place.load().banks.is_empty() {
+        let names = [
+            "Slow Glass",
+            "Copper Pad",
+            "Low Tide",
+            "Two Suns",
+            "Wire Bass",
+        ];
+        let files = [("Evening Set", 256u16), ("Basses", 40), ("Finds", 3)].map(|(bank, n)| {
+            let singles = (0..n).map(|i| {
+                let mut words = init_patch::single();
+                words[0x13] = i;
+                let name = names[usize::from(i) % names.len()];
+                let name = if i < 5 {
+                    name.to_owned()
+                } else {
+                    format!("{name} {}", i / 5 + 1)
+                };
+                encode_ascii_name(&name, &mut words[0x3A..]);
+                words
+            });
+            let presets = PresetBank {
+                singles: singles.collect(),
+                multis: vec![init_patch::multi(); if n == 256 { 128 } else { 0 }],
+            };
+            let file = place.data.join(format!("{bank}.syx"));
+            presets.save_to(&file).expect("write demo bank");
+            file
+        });
+        assert!(!place.import(&files).failed());
+    }
+    place
+}
+
 pub fn main() {
     let out_dir = std::env::args()
         .nth(1)
@@ -356,7 +400,7 @@ pub fn main() {
             bg3d_enabled: true,
             ..Settings::default()
         };
-        let shared = Arc::new(Shared::new(settings));
+        let shared = Arc::new(Shared::new(settings, demo_library()));
         shared
             .status
             .store(EngineStatus::NoFirmware as u8, Ordering::Release);
@@ -380,7 +424,7 @@ pub fn main() {
         bg3d_enabled: true,
         ..Settings::default()
     };
-    let mut worker = EngineWorker::spawn(settings);
+    let mut worker = EngineWorker::spawn(settings, demo_library());
     let shared = Arc::clone(&worker.shared);
 
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -437,6 +481,8 @@ pub fn main() {
     let params = Arc::new(SunboxParams::default());
     {
         let mut patch = params.persisted_patch.lock().unwrap();
+        patch.adopt_init_patch();
+        "Slow Glass".clone_into(&mut patch.name);
         patch.pole_lp = [true, true, false, true];
         patch.routing_slots = [
             [8, 4, 5, 5], // R1: LFO1 + ENV2 * ENV2 -> CUTOFF
@@ -445,6 +491,8 @@ pub fn main() {
             [3, 3, 7, 7], // R4: RCO1 + RCO2 * LFO1 -> VCF IN
         ];
     }
+
+    "Slow Glass".clone_into(&mut shared.patch_name.lock().unwrap());
 
     // Request live TMS320C25 Wave Flash preview for RCO / ROM pages.
     shared.send(Control::RequestWavePreview {
@@ -468,6 +516,9 @@ pub fn main() {
         (5, 1, false, "routing_ctrl.png"),
         (5, 2, false, "routing_vel.png"),
         (6, 0, false, "patches.png"),
+        (6, 1, false, "patches_banks.png"),
+        (6, 2, false, "patches_store.png"),
+        (6, 3, false, "patches_remove.png"),
         (6, 0, true, "patches_multi.png"),
         (7, 0, false, "rom.png"),
         (8, 0, false, "analyzer.png"),
@@ -483,6 +534,8 @@ pub fn main() {
         }
         snap.set_page(page);
         snap.set_routing_subview(routing_sub);
+        snap.set_managing_banks(page == 6 && routing_sub % 2 == 1);
+        snap.set_asking(page == 6 && routing_sub >= 2);
         snap.set_multi_mode(multi_mode);
         capture_page(
             &mut gl,

@@ -17,8 +17,6 @@ use crate::settings::{self, Settings};
 pub const STORED_OS_FILENAME: &str = "SUNOS_202.MID";
 /// Canonical filename stored inside the plugin data directory for an optional user RCO Wave ROM.
 pub const STORED_WAVE_ROM_FILENAME: &str = "sunbox_wave_rom.bin";
-/// Canonical filename stored inside the plugin data directory for imported presets.
-pub const STORED_PRESET_BANK_FILENAME: &str = "sunbox_presets.syx";
 
 /// Number of Single preset slots.
 pub const NUM_SINGLES: usize = 256;
@@ -141,7 +139,7 @@ pub fn read_import_file(src: &Path) -> Result<Vec<u8>, String> {
     fs::read(src).map_err(|e| format!("cannot read {}: {e}", src.display()))
 }
 
-fn write_atomically(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomically(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = dest.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
@@ -283,50 +281,55 @@ impl PresetBank {
         }
     }
 
-    /// Replaces the slots present in `newer`, keeping the rest.
+    /// The bank as one bulk dump, which fills an instrument's memory from slot 1.
     #[must_use]
-    pub fn overlaid_with(mut self, newer: &Self) -> Self {
-        fn overlay<T: Copy>(old: &mut Vec<T>, new: &[T]) {
-            let kept = old.split_off(new.len().min(old.len()));
-            new.clone_into(old);
-            old.extend(kept);
+    pub fn to_sysex(&self) -> Vec<u8> {
+        let mut words = self.singles.concat();
+        if !self.multis.is_empty() {
+            // The Multis follow a full set of Singles.
+            words.resize(NUM_SINGLES * SINGLE_WORDS, 0);
+            words.extend(self.multis.as_flattened());
         }
-        overlay(&mut self.singles, &newer.singles);
-        overlay(&mut self.multis, &newer.multis);
-        self
+        encode_preset_dump(&words)
     }
 
-    /// Stores the bank in `dir` as a Sunbox bulk dump SysEx.
+    /// Stores the bank at `path` as a bulk dump SysEx.
     ///
     /// # Errors
     /// Returns an error string if writing fails.
-    pub fn save_to(&self, dir: &Path) -> Result<PathBuf, String> {
-        let mut words = self.singles.concat();
-        words.extend(self.multis.as_flattened());
-        let dest = dir.join(STORED_PRESET_BANK_FILENAME);
-        write_atomically(&dest, &encode_preset_dump(&words))?;
-        Ok(dest)
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        write_atomically(path, &self.to_sysex())
     }
 
-    /// Loads a bank from disk.
+    /// Loads the bank that [`Self::save_to`] stored.
     ///
     /// # Errors
     /// Returns an error string if the file is unreadable or holds no bank.
     pub fn load(path: &Path) -> Result<Self, String> {
-        match decode_preset_file(&read_import_file(path)?)? {
-            PresetFile::Bank(bank) => Ok(bank),
-            PresetFile::Single(_) => Err("file holds a single patch, not a bank".to_owned()),
-        }
+        let found = decode_preset_file(&read_import_file(path)?)?;
+        found
+            .banks
+            .into_iter()
+            .next()
+            .or_else(|| {
+                (!found.singles.is_empty()).then_some(Self {
+                    singles: found.singles,
+                    multis: Vec::new(),
+                })
+            })
+            .ok_or_else(|| "file holds no preset bank".to_owned())
     }
 }
 
-/// Contents of an imported preset file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PresetFile {
-    /// One patch, meant for the edit buffer.
-    Single(Box<[u16; SINGLE_WORDS]>),
-    /// Two or more presets, meant for the preset slots.
-    Bank(PresetBank),
+/// What an imported preset file holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PresetFile {
+    /// Dumps of two or more presets.
+    pub banks: Vec<PresetBank>,
+    /// Patches dumped one by one.
+    pub singles: Vec<[u16; SINGLE_WORDS]>,
+    /// A direct write into the edit buffer.
+    pub edit_buffer: Option<Box<[u16; SINGLE_WORDS]>>,
 }
 
 /// Encodes a 64-word Single Patch into a canonical synth OS v2.02 Single Preset Bulk Dump
@@ -347,48 +350,51 @@ fn encode_preset_dump(words: &[u16]) -> Vec<u8> {
     out
 }
 
-/// Decodes a preset file: `.mid`, `.syx`, or a `.zip` of one, holding a preset bulk dump
+/// Decodes a preset file: `.mid`, `.syx`, or a `.zip` of one, holding preset bulk dumps
 /// (`F0 31 40..7F 66`) or legacy direct SRAM writes (`F0 31 3E/3F 66`), or a raw 128-byte patch.
 ///
 /// # Errors
 /// Returns a human-readable error if the file holds no Sunbox presets.
 pub fn decode_preset_file(bytes: &[u8]) -> Result<PresetFile, String> {
-    let mut single = [0u16; SINGLE_WORDS];
+    let mut found = PresetFile::default();
     if bytes.len() == SINGLE_WORDS * 2 {
+        let mut single = [0u16; SINGLE_WORDS];
         for (dst, &pair) in single.iter_mut().zip(bytes.as_chunks::<2>().0) {
             *dst = u16::from_le_bytes(pair);
         }
-        return Ok(PresetFile::Single(Box::new(single)));
+        found.singles.push(single);
+        return Ok(found);
     }
 
     let messages = sysex_messages(bytes).map_err(|e| format!("not a Sunbox preset file: {e}"))?;
+    let mut edit_buffer = Box::new([0u16; SINGLE_WORDS]);
     let mut got_part = [false; 2];
     let mut other = None;
     for msg in &messages {
         match dump_kind(msg) {
             Some(DumpKind::Presets) => {
                 let words = dump_words(msg)?;
-                return match words.len() / SINGLE_WORDS {
-                    0 => Err("preset dump is too short".to_owned()),
-                    1 => {
-                        single.copy_from_slice(&words[..SINGLE_WORDS]);
-                        Ok(PresetFile::Single(Box::new(single)))
-                    }
-                    _ => Ok(PresetFile::Bank(PresetBank::from_words(&words))),
-                };
+                match words.as_chunks::<SINGLE_WORDS>().0 {
+                    [] => return Err("preset dump is too short".to_owned()),
+                    [single] => found.singles.push(*single),
+                    _ => found.banks.push(PresetBank::from_words(&words)),
+                }
             }
             None => {
                 if let Some((part, words)) = sram_patch_half(msg) {
-                    single[part * 32..][..32].copy_from_slice(&words);
+                    edit_buffer[part * 32..][..32].copy_from_slice(&words);
                     got_part[part] = true;
                 }
             }
             kind => other = other.or(kind),
         }
     }
-
     if got_part == [true; 2] {
-        return Ok(PresetFile::Single(Box::new(single)));
+        found.edit_buffer = Some(edit_buffer);
+    }
+
+    if found != PresetFile::default() {
+        return Ok(found);
     }
     Err(match other {
         Some(DumpKind::Waves { .. }) => "this file holds waves: load it on the ROM page",
@@ -471,7 +477,7 @@ mod tests {
         }
         let syx = encode_single_patch_sysex(&words);
         let decoded = decode_preset_file(&syx).expect("decode sysex");
-        assert_eq!(decoded, PresetFile::Single(Box::new(words)));
+        assert_eq!(decoded.singles, [words]);
     }
 
     /// Wraps SysEx messages into a Standard MIDI File, one track each.
@@ -514,8 +520,8 @@ mod tests {
     fn full_nvram_dump_in_a_midi_file_imports_all_presets_and_survives_storage() {
         let nvram = test_nvram(0x7B00);
         let file = smf(&[encode_preset_dump(&nvram)]);
-        let PresetFile::Bank(bank) = decode_preset_file(&file).unwrap() else {
-            panic!("expected a bank");
+        let [bank] = &decode_preset_file(&file).unwrap().banks[..] else {
+            panic!("expected one bank");
         };
         assert_eq!((bank.singles.len(), bank.multis.len()), (256, 128));
         assert_eq!(bank.singles[255], nvram[255 * 64..256 * 64]);
@@ -525,23 +531,10 @@ mod tests {
         );
 
         let dir = std::env::temp_dir().join(format!("sunbox-bank-{}", std::process::id()));
-        let path = bank.save_to(&dir).unwrap();
-        assert_eq!(PresetBank::load(&path).unwrap(), bank);
+        let path = dir.join("bank.syx");
+        bank.save_to(&path).unwrap();
+        assert_eq!(&PresetBank::load(&path).unwrap(), bank);
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn partial_bank_replaces_only_its_own_slots() {
-        let old = PresetBank::from_words(&test_nvram(0x5100));
-        let new = PresetBank {
-            singles: vec![[7; 64]; 3],
-            multis: vec![],
-        };
-        let merged = old.clone().overlaid_with(&new);
-        assert_eq!(merged.singles[..3], new.singles);
-        assert_eq!(merged.singles[3..], old.singles[3..]);
-        assert_eq!(merged.multis, old.multis);
-        assert_eq!(PresetBank::default().overlaid_with(&new), new);
     }
 
     #[test]

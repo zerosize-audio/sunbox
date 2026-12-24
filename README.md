@@ -51,12 +51,22 @@ The OS starts in well under a second. The plugin keeps its own copy, and **OPEN 
 
 The synth starts with a set of free (CC0) waves made for this project, and no factory presets. JoMoX offers both the factory presets and the factory waveset on the same page as the OS:
 
-- **Presets:** click **IMPORT** on the PATCHES page and pick `Sun20FactPresets.mid`. It replaces all 256 single and 128 multi presets. A file with a single patch loads into the current sound instead. **EXPORT .SYX** saves the current patch.
+- **Presets:** click **IMPORT** on the PATCHES page and pick `Sun20FactPresets.mid`. It becomes a bank of 256 single and 128 multi presets.
 - **Waves:** click **LOAD WAVESET .MID / .BIN** and pick `SunSyn20WaveSet.mid`. It fills banks 1 to 7 and leaves bank 8 alone. **USE CC0 DEFAULT** brings the free waves back.
 
 Load both: many factory presets are built on the factory waves and sound wrong without them.
 
 The ROM page also puts your own WAV files into any wave slot, and **EXPORT .BIN ROM** saves the result.
+
+### Banks
+
+You can keep as many banks as you like, and an import never replaces one you have. Pick several files at once if you want to. Files with a single patch are collected in a bank called SINGLES.
+
+![The PATCHES page](docs/media/patches.png)
+
+Click a patch to select it, and double-click it or press **LOAD** to play it. **STORE** keeps the current sound: it asks whether to replace the selected patch or add a new one to SINGLES. The arrows on HOME step through all banks in order.
+
+**MANAGE** lists the banks, where you can open, rename, reorder, export and remove them. The banks stay on your computer and are there in every project. A project saves its sound, but a multi plays the presets of its bank, so keep the bank if you use one.
 
 ## The editor
 

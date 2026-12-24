@@ -152,12 +152,6 @@ impl SunboxEngine {
         decode_patch_name(&self.bus.sram[0x041A..=0x041F])
     }
 
-    /// Decodes the 12-character ASCII patch name for preset slot `program` (`0..=255`).
-    #[must_use]
-    pub fn preset_patch_name(&self, program: u8) -> String {
-        decode_patch_name(&self.preset_words(program)[0x3A..])
-    }
-
     /// Loads an external RCO Wave Flash binary (`1,048,576` bytes = 8 banks, or `131,072` bytes = bank 0).
     ///
     /// # Errors

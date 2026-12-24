@@ -1,6 +1,7 @@
 //! Dedicated worker-thread pure-silicon audio engine, lock-free stereo audio ring, and
 //! 16,384-frame lock-free `AnalyzerRing` for Sunbox.
 
+use std::iter::repeat;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -11,6 +12,7 @@ use crossbeam_queue::ArrayQueue;
 use rtrb::{Consumer, Producer, RingBuffer};
 use sunbox_core::{FirmwareImage, SunboxEngine};
 
+use crate::banks::{Id, Place};
 use crate::init_patch;
 use crate::os_files::{self, PresetBank};
 use crate::params::{EXTRA_PARAM_CC, NUM_CC_PARAMS, PARAM_CC, PARAM_DEFAULTS, PersistedPatch};
@@ -187,12 +189,9 @@ pub enum Control {
     SelectSinglePreset(u8),
     /// Store 64-word Single patch into NVRAM slot `slot` (`0..=255`).
     StoreSinglePreset { slot: u8, words: Box<[u16; 64]> },
-    /// Load an imported bank into the NVRAM preset slots. `stored` is its copy on disk, reloaded
-    /// whenever the OS boots.
-    ImportPresetBank {
-        bank: Box<PresetBank>,
-        stored: PathBuf,
-    },
+    /// Load bank `id` of the library, which holds `presets`, into the NVRAM preset slots. The OS
+    /// finds it there again whenever it boots.
+    OpenBank { id: Id, presets: Box<PresetBank> },
     /// Switch Single vs 8-Part Multi mode and load Multi preset (`0..=127`) through OS `0x49AE`.
     SetMultiMode {
         enabled: bool,
@@ -258,7 +257,10 @@ pub struct Shared {
     pub reference_words: Mutex<[u16; 64]>,
     pub loaded_preset_words: Mutex<[u16; 64]>,
     pub preset_revision: AtomicU64,
-    pub preset_names: Mutex<Vec<String>>,
+    /// The bank of the library in NVRAM, or the one to put there when the OS boots.
+    pub open_bank: Mutex<Option<Id>>,
+    /// Where the library of banks is.
+    pub place: Place,
     pub multi_presets: Mutex<Vec<[u16; 34]>>,
     pub wave_preview: Mutex<WavePreviewSnapshot>,
     pub wave_rom_notice: Mutex<Option<(String, bool)>>,
@@ -269,11 +271,7 @@ pub struct Shared {
 
 impl Shared {
     #[must_use]
-    pub fn new(settings: Settings) -> Self {
-        let mut names = vec!["Init Single".to_owned(); 256];
-        "Template 2".clone_into(&mut names[1]);
-        "Template 3".clone_into(&mut names[2]);
-        "Template 4".clone_into(&mut names[3]);
+    pub fn new(settings: Settings, place: Place) -> Self {
         Self {
             controls: ArrayQueue::new(CONTROL_QUEUE_CAP),
             worker_thread: Mutex::new(None),
@@ -299,7 +297,8 @@ impl Shared {
             reference_words: Mutex::new(init_patch::single()),
             loaded_preset_words: Mutex::new(init_patch::single()),
             preset_revision: AtomicU64::new(0),
-            preset_names: Mutex::new(names),
+            open_bank: Mutex::new(None),
+            place,
             multi_presets: Mutex::new(vec![init_patch::multi(); os_files::NUM_MULTIS]),
             wave_preview: Mutex::new(WavePreviewSnapshot::default()),
             wave_rom_notice: Mutex::new(None),
@@ -376,8 +375,8 @@ impl EngineWorker {
     /// discovery if a user-supplied synth OS image is already configured.
     #[must_use]
     #[allow(clippy::missing_panics_doc)]
-    pub fn spawn(settings: Settings) -> Self {
-        let shared = Arc::new(Shared::new(settings.clone()));
+    pub fn spawn(settings: Settings, place: Place) -> Self {
+        let shared = Arc::new(Shared::new(settings.clone(), place));
         let (producer, consumer) = RingBuffer::<[f32; 2]>::new(AUDIO_RING_FRAMES);
         let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -457,9 +456,11 @@ fn worker_loop(
         }
     }
 
+    shared.place.adopt_old_bank();
+
     // Attempt initial BYO OS boot if an OS path is already available.
     if let Some(fw_path) = os_files::resolve_firmware_path(&settings) {
-        boot_firmware_from_path(&mut engine, shared, &fw_path, &settings);
+        boot_firmware_from_path(&mut engine, shared, &fw_path);
     } else {
         shared
             .status
@@ -536,26 +537,20 @@ fn worker_loop(
                 Control::SelectSinglePreset(slot) => {
                     loaded_cc.track(&select_single_preset(&mut engine, shared, slot));
                 }
-                Control::ImportPresetBank { bank, stored } => {
-                    settings.preset_bank_path = Some(stored);
-                    // Without an OS there is no NVRAM yet; booting loads the stored copy.
+                Control::OpenBank { id, presets } => {
+                    *shared
+                        .open_bank
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(id);
+                    // Without an OS there is no NVRAM yet; booting loads the bank.
                     if engine.is_booted() {
-                        load_preset_bank(&mut engine, shared, &bank);
+                        load_preset_bank(&mut engine, shared, &presets);
                     }
                 }
                 Control::StoreSinglePreset { slot, words } => {
                     loaded_cc.track(&words);
                     engine.store_single_preset_words(slot, &words);
-                    let nm = crate::patch_model::decode_ascii_name(&words[0x3A..0x40]);
-                    if let Ok(mut names) = shared.preset_names.lock()
-                        && usize::from(slot) < names.len()
-                    {
-                        names[usize::from(slot)] = if nm.is_empty() {
-                            format!("Single {:03}", u16::from(slot) + 1)
-                        } else {
-                            nm
-                        };
-                    }
+                    shared.program_index.store(slot, Ordering::Relaxed);
                     *shared
                         .reference_words
                         .lock()
@@ -680,6 +675,9 @@ fn worker_loop(
                         cc_values,
                         extra_ccs,
                     } = *boxed;
+                    if let Some(id) = patch.bank {
+                        restore_bank(&mut engine, shared, id);
+                    }
                     if engine.is_booted() {
                         let words = apply_persisted_patch(
                             &mut engine,
@@ -703,10 +701,10 @@ fn worker_loop(
                     if let Some(p) = path_opt {
                         settings.firmware_path = Some(p.clone());
                         loaded_cc = LoadedCcs::default();
-                        boot_firmware_from_path(&mut engine, shared, &p, &settings);
+                        boot_firmware_from_path(&mut engine, shared, &p);
                     } else if let Some(p) = os_files::resolve_firmware_path(&settings) {
                         loaded_cc = LoadedCcs::default();
-                        boot_firmware_from_path(&mut engine, shared, &p, &settings);
+                        boot_firmware_from_path(&mut engine, shared, &p);
                     } else {
                         shared
                             .status
@@ -855,23 +853,37 @@ impl LoadedCcs {
     }
 }
 
-/// Copies `bank` into the emulated NVRAM slots.
-fn load_preset_bank(engine: &mut SunboxEngine, shared: &Shared, bank: &PresetBank) {
-    for (slot, words) in (0u8..=255).zip(&bank.singles) {
-        engine.store_single_preset_words(slot, words);
+/// Opens the bank a project was saved with, if it is another one and still in the library.
+fn restore_bank(engine: &mut SunboxEngine, shared: &Shared, id: Id) {
+    let mut open = shared
+        .open_bank
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if *open == Some(id) {
+        return;
     }
-    for (slot, words) in (0u8..128).zip(&bank.multis) {
-        engine.store_multi_preset_words(slot, words);
+    if !engine.is_booted() {
+        *open = Some(id);
+    } else if let Some(bank) = shared.place.load().banks.iter().find(|b| b.id == id) {
+        *open = Some(id);
+        load_preset_bank(engine, shared, &bank.presets);
     }
-    refresh_preset_directory(engine, shared);
 }
 
-fn refresh_preset_directory(engine: &SunboxEngine, shared: &Shared) {
-    *shared
-        .preset_names
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) =
-        (0u8..=255).map(|p| engine.preset_patch_name(p)).collect();
+/// Fills the emulated NVRAM slots with `bank`; slots it does not have get initial presets.
+fn load_preset_bank(engine: &mut SunboxEngine, shared: &Shared, bank: &PresetBank) {
+    let singles = bank.singles.iter().copied();
+    for (slot, words) in (0u8..=255).zip(singles.chain(repeat(init_patch::single()))) {
+        engine.store_single_preset_words(slot, &words);
+    }
+    let multis = bank.multis.iter().copied();
+    for (slot, words) in (0u8..128).zip(multis.chain(repeat(init_patch::multi()))) {
+        engine.store_multi_preset_words(slot, &words);
+    }
+    refresh_multi_directory(engine, shared);
+}
+
+fn refresh_multi_directory(engine: &SunboxEngine, shared: &Shared) {
     *shared
         .multi_presets
         .lock()
@@ -879,12 +891,7 @@ fn refresh_preset_directory(engine: &SunboxEngine, shared: &Shared) {
         (0u8..128).map(|m| engine.multi_preset_words(m)).collect();
 }
 
-fn boot_firmware_from_path(
-    engine: &mut SunboxEngine,
-    shared: &Arc<Shared>,
-    path: &PathBuf,
-    settings: &Settings,
-) {
+fn boot_firmware_from_path(engine: &mut SunboxEngine, shared: &Arc<Shared>, path: &PathBuf) {
     shared
         .status
         .store(EngineStatus::Booting as u8, Ordering::Release);
@@ -935,17 +942,18 @@ fn boot_firmware_from_path(
                 .patch_name
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = engine.edit_patch_name();
-            match settings.preset_bank_path.as_deref().map(PresetBank::load) {
-                Some(Ok(bank)) => load_preset_bank(engine, shared, &bank),
-                Some(Err(e)) => {
-                    refresh_preset_directory(engine, shared);
-                    *shared
-                        .wave_rom_notice
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) =
-                        Some((format!("IMPORTED PRESETS NOT LOADED: {e}"), true));
+            {
+                let library = shared.place.load();
+                let mut open = shared
+                    .open_bank
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(bank) = library.bank_or_first(*open) {
+                    *open = Some(bank.id);
+                    load_preset_bank(engine, shared, &bank.presets);
+                } else {
+                    refresh_multi_directory(engine, shared);
                 }
-                None => refresh_preset_directory(engine, shared),
             }
             refresh_wave_preview(engine, shared, None);
             shared
@@ -1151,6 +1159,14 @@ fn apply_persisted_patch(
 mod tests {
     use super::*;
 
+    /// A library without banks, apart from the user's own.
+    fn no_library() -> Place {
+        Place {
+            data: std::env::temp_dir().join("sunbox-no-library"),
+            old_bank: None,
+        }
+    }
+
     #[test]
     fn analyzer_ring_pushes_and_snapshots_chronologically() {
         let ring = AnalyzerRing::new(48_000.0);
@@ -1181,7 +1197,7 @@ mod tests {
             firmware_path: Some(fw_path),
             ..Settings::default()
         };
-        let mut worker = EngineWorker::spawn(settings);
+        let mut worker = EngineWorker::spawn(settings, no_library());
 
         // Wait up to 4 seconds for genuine BIOS -> OS v2.02 boot.
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -1245,7 +1261,7 @@ mod tests {
             firmware_path: Some(fw_path),
             ..Settings::default()
         };
-        let mut worker = EngineWorker::spawn(settings);
+        let mut worker = EngineWorker::spawn(settings, no_library());
         let deadline = Instant::now() + Duration::from_secs(4);
         while worker.shared.status() != EngineStatus::Running {
             assert!(Instant::now() < deadline, "worker failed to boot");
@@ -1370,10 +1386,13 @@ mod tests {
         let Some(fw_path) = sunbox_core::discover_local_firmware() else {
             return;
         };
-        let mut worker = EngineWorker::spawn(Settings {
-            firmware_path: Some(fw_path),
-            ..Settings::default()
-        });
+        let mut worker = EngineWorker::spawn(
+            Settings {
+                firmware_path: Some(fw_path),
+                ..Settings::default()
+            },
+            no_library(),
+        );
         let deadline = Instant::now() + Duration::from_secs(5);
         while worker.shared.status() != EngineStatus::Running && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
@@ -1433,11 +1452,12 @@ mod tests {
         }
     }
 
-    fn boot_worker(settings: Settings) -> Option<EngineWorker> {
-        let worker = EngineWorker::spawn(Settings {
+    fn boot_worker(settings: Settings, place: Place) -> Option<EngineWorker> {
+        let settings = Settings {
             firmware_path: Some(sunbox_core::discover_local_firmware()?),
             ..settings
-        });
+        };
+        let worker = EngineWorker::spawn(settings, place);
         let deadline = Instant::now() + Duration::from_secs(8);
         while worker.shared.status() != EngineStatus::Running {
             assert!(Instant::now() < deadline, "worker failed to boot");
@@ -1485,7 +1505,11 @@ mod tests {
     #[test]
     #[allow(clippy::cast_possible_truncation)]
     fn imported_bank_loads_exactly_and_live_edits_leave_preset_1_alone() {
-        let Some(mut worker) = boot_worker(Settings::default()) else {
+        let library = Place {
+            data: std::env::temp_dir().join(format!("sunbox-open-{}", std::process::id())),
+            old_bank: None,
+        };
+        let Some(mut worker) = boot_worker(Settings::default(), library.clone()) else {
             eprintln!("skipping preset bank test: no local SUNOS_202.MID");
             return;
         };
@@ -1499,15 +1523,18 @@ mod tests {
             crate::patch_model::encode_ascii_name(&format!("Bank {i}"), &mut words[0x3A..]);
         }
         bank.multis[5][0] = 0x1234;
-        worker.shared.send(Control::ImportPresetBank {
-            bank: Box::new(bank.clone()),
-            stored: PathBuf::from("/nonexistent"),
+        let file = library.data.join("Set.syx");
+        bank.save_to(&file).unwrap();
+        assert!(!library.import(&[file]).failed());
+        let id = library.load().banks[0].id;
+        worker.shared.send(Control::OpenBank {
+            id,
+            presets: Box::new(bank.clone()),
         });
 
         worker.shared.send(Control::SelectSinglePreset(200));
         echo_params(&mut worker, &bank.singles[200]);
         assert_eq!(run_and_read_patch(&mut worker), bank.singles[200]);
-        assert_eq!(worker.shared.preset_names.lock().unwrap()[255], "Bank 255");
         assert_eq!(worker.shared.multi_presets.lock().unwrap()[5][0], 0x1234);
 
         // A live edit runs through NVRAM slot 0, which holds preset 1.
@@ -1523,6 +1550,52 @@ mod tests {
         // A real knob move after the load still gets through.
         worker.shared.send_cc_rt(14, 100);
         assert_eq!(run_and_read_patch(&mut worker)[0x13] & 0xFF, 200);
+
+        // A bank with fewer presets leaves none of the last one behind.
+        let short = PresetBank {
+            singles: vec![bank.singles[7]],
+            multis: Vec::new(),
+        };
+        let other = library.keep_single(&short.singles[0]).show.unwrap().0;
+        worker.shared.send(Control::OpenBank {
+            id: other,
+            presets: Box::new(short),
+        });
+        worker.shared.send(Control::SelectSinglePreset(200));
+        assert_eq!(run_and_read_patch(&mut worker), init_patch::single());
+        assert_eq!(
+            worker.shared.multi_presets.lock().unwrap()[5],
+            init_patch::multi()
+        );
+
+        // A project opens the bank it was saved with, also after a restart.
+        let patch = PersistedPatch {
+            bank: Some(id),
+            ..PersistedPatch::default()
+        };
+        let payload = RestorePatchPayload {
+            patch,
+            cc_values: PARAM_DEFAULTS,
+            extra_ccs: EXTRA_PARAM_CC.map(|cc| (cc, 0)),
+        };
+        worker
+            .shared
+            .send(Control::RestorePatch(Box::new(payload.clone())));
+        run_and_read_patch(&mut worker);
+        assert_eq!(*worker.shared.open_bank.lock().unwrap(), Some(id));
+        worker.shared.send(Control::SelectSinglePreset(200));
+        assert_eq!(run_and_read_patch(&mut worker), bank.singles[200]);
+        drop(worker);
+        library.shift(other, true).unwrap();
+        let mut worker = boot_worker(Settings::default(), library.clone()).unwrap();
+        assert_eq!(*worker.shared.open_bank.lock().unwrap(), Some(other));
+        worker.shared.send(Control::RestorePatch(Box::new(payload)));
+        run_and_read_patch(&mut worker);
+        assert_eq!(*worker.shared.open_bank.lock().unwrap(), Some(id));
+        worker.shared.send(Control::SelectSinglePreset(200));
+        assert_eq!(run_and_read_patch(&mut worker), bank.singles[200]);
+        drop(worker);
+        std::fs::remove_dir_all(library.data).unwrap();
     }
 
     #[test]
@@ -1537,11 +1610,16 @@ mod tests {
         let (rom, summary) = os_files::import_wave_rom(&waveset, &dir, None).unwrap();
         assert_eq!(summary, "WAVESET INTO BANK 1, 2, 3, 4, 5, 6, 7");
         let bank = PresetBank::load(&presets).unwrap();
-        let Some(mut worker) = boot_worker(Settings {
+        let settings = Settings {
             wave_rom_path: Some(rom),
-            preset_bank_path: Some(bank.save_to(&dir).unwrap()),
             ..Settings::default()
-        }) else {
+        };
+        // The presets an older version kept are there from the start.
+        let place = Place {
+            data: dir.clone(),
+            old_bank: Some(presets),
+        };
+        let Some(mut worker) = boot_worker(settings, place) else {
             return;
         };
         let _ = std::fs::remove_dir_all(&dir);

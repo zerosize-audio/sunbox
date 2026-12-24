@@ -1,20 +1,36 @@
-//! `PATCHES` tab: 256 Single Presets (Bank A 001–128 + Bank B 129–256) with search filter,
-//! 12-char Patch Name, Store/Revert/Init, `.mid`/`.syx` Import, `.syx` Export, AND full 128-slot 8-Part
-//! Multi Preset Editor.
+//! `PATCHES` tab: the banks of the library with the Singles of one, a list to manage the banks,
+//! and the 8-part editor for the Multis of the bank in the synth's memory.
 
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 
 use nih_plug::prelude::ParamSetter;
-use nih_plug_egui::egui::{Align2, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use nih_plug_egui::egui::{
+    Align2, CornerRadius, Key, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+};
 use zerosize_ui::{
-    Button, Capsule, Field, Label, Segment, Skin, Type, metrics, paint_tracked, rule, table_header,
+    Button, Capsule, Field, Label, RowEvent, Segment, Skin, TableRow, Type, metrics, rule,
+    table_header,
 };
 
+use crate::banks::{self, Bank, Id, count};
+use crate::editor::library::slot_label;
 use crate::editor::widgets::{at, draw_typed_pill, named_stepper};
-use crate::editor::{DialogKind, EditorUi};
+use crate::editor::{DialogKind, EditorUi, body};
 use crate::engine::Control;
+use crate::init_patch;
 use crate::patch_model::{MultiPatch, OUTPUT_LABELS};
+
+/// Rows of a list, and the patches of a page in two columns of them.
+const ROWS: usize = 12;
+pub(super) const PATCHES_PER_PAGE: usize = 2 * ROWS;
+const ROW_H: f32 = 48.0;
+const LIST_Y: f32 = 280.0;
+/// The panel beside a list.
+const PANEL_X: f32 = 900.0;
+const PANEL_W: f32 = 330.0;
+/// Longest name of a patch, in characters.
+const PATCH_NAME_LEN: usize = 12;
 
 impl EditorUi {
     pub(super) fn draw_patches(&mut self, ui: &mut Ui, plate: Rect, setter: &ParamSetter) {
@@ -28,15 +44,13 @@ impl EditorUi {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let mut mode_idx = usize::from(patch.multi_mode);
 
         at(
             ui,
             Rect::from_min_size(pos2(x0, 88.0), vec2(span, 60.0)),
             |ui| {
                 ui.add(Label::title("PATCHES & MULTI").style(Type::TITLE.sized(36.0)));
-                let hint =
-                    "256 SINGLE PRESETS (BANK A/B) · 128 MULTI PRESETS (8-PART) · LIVE SYSEX";
+                let hint = "BANKS OF 256 SINGLES AND 128 MULTIS, FROM YOUR OWN FILES";
                 ui.add(match &self.notice {
                     Some((msg, true)) => Label::sub(msg).color(Skin::current(ui.ctx()).danger),
                     Some((msg, false)) => Label::sub(msg),
@@ -45,290 +59,521 @@ impl EditorUi {
             },
         );
 
-        let mut import_clicked = false;
-        let mut export_clicked = false;
-        let mut init_clicked = false;
-        let mut store_clicked = false;
-        let mut revert_clicked = false;
         let mut mode_switched = false;
-        let mut name_changed = false;
-
-        // Mode & Action Bar
+        let mut manage_clicked = false;
+        let mut import_clicked = false;
+        let mut bank_chosen = None;
+        let managing = self.library.managing;
         at(
             ui,
             Rect::from_min_size(pos2(x0, 156.0), vec2(span, 44.0)),
             |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 14.0;
+                    let mut mode = usize::from(patch.multi_mode);
                     if ui
                         .add(
-                            Segment::new(&mut mode_idx, &["SINGLE (256)", "MULTI (128)"])
+                            Segment::new(&mut mode, &["SINGLE", "MULTI"])
                                 .caption("MODE")
                                 .gap(16.0),
                         )
                         .changed()
                     {
-                        patch.multi_mode = mode_idx == 1;
+                        patch.multi_mode = mode == 1;
                         mode_switched = true;
                     }
-
-                    ui.add_space(8.0);
-                    let name_buf = if patch.multi_mode {
-                        &mut patch.multi.name
-                    } else {
-                        &mut self.patch_name_buf
-                    };
-                    if ui.add(Field::editable(name_buf).width(210.0)).changed() {
-                        let trimmed: String = name_buf.chars().take(12).collect();
-                        name_buf.clone_from(&trimmed);
-                        if !patch.multi_mode {
-                            patch.name = trimmed;
-                        }
-                        name_changed = true;
-                    }
-                    ui.add_space(6.0);
-
-                    if !patch.multi_mode {
-                        if ui.add(Button::new("STORE").strong(true)).clicked() {
-                            store_clicked = true;
-                        }
-                        if ui.add(Button::new("REVERT")).clicked() {
-                            revert_clicked = true;
-                        }
-                    }
-                    if ui.add(Button::new("IMPORT")).clicked() {
-                        import_clicked = true;
-                    }
-                    if ui.add(Button::new("EXPORT .SYX")).clicked() {
-                        export_clicked = true;
-                    }
-                    if ui.add(Button::new("INIT")).clicked() {
-                        init_clicked = true;
-                    }
+                    ui.add_space(24.0);
+                    ui.add(Label::caption("BANK"));
+                    bank_chosen = self.draw_bank_stepper(ui, patch.multi_mode);
                 });
             },
         );
-
-        if mode_switched {
-            let mw = patch.multi.to_words();
-            let multi_en = patch.multi_mode;
-            let multi_idx = patch.multi.index;
-            self.persist_patch_only(patch.clone());
-            self.shared.send(Control::SetMultiMode {
-                enabled: multi_en,
-                multi_idx,
-                multi_words: Box::new(mw),
-            });
-        } else if name_changed {
-            if patch.multi_mode {
-                let mw = patch.multi.to_words();
-                let multi_idx = patch.multi.index;
-                self.persist_patch_only(patch.clone());
-                self.shared.send(Control::SetMultiMode {
-                    enabled: true,
-                    multi_idx,
-                    multi_words: Box::new(mw),
+        at(
+            ui,
+            Rect::from_min_size(pos2(PANEL_X, 156.0), vec2(PANEL_W, 44.0)),
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    let label = if managing { "DONE" } else { "MANAGE" };
+                    manage_clicked = ui
+                        .add(Button::new(label).strong(managing).width(158.0))
+                        .clicked();
+                    import_clicked = ui.add(Button::new("IMPORT").width(158.0)).clicked();
                 });
-            } else {
-                self.shared
-                    .patch_name
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone_from(&patch.name);
-                self.commit_persisted_patch(patch.clone());
-            }
-        }
-
-        if store_clicked {
-            let slot = self.shared.program_index.load(Ordering::Relaxed);
-            let words = self.pack_current_single_words(&mut patch);
-            self.persist_patch_only(patch.clone());
-            self.shared.send(Control::StoreSinglePreset {
-                slot,
-                words: Box::new(words),
-            });
-            self.notice = Some((
-                format!("STORED '{}' TO SLOT {:03}", patch.name, u16::from(slot) + 1),
-                false,
-            ));
-        }
-        if revert_clicked {
-            let ref_w = *self
-                .shared
-                .reference_words
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            self.apply_imported_patch_words(&ref_w, setter);
-            self.notice = Some(("REVERTED TO LOADED PRESET".to_owned(), false));
-        }
-        if import_clicked {
-            self.open_file_dialog(DialogKind::ImportPatch);
-        }
-        if export_clicked {
-            self.open_file_dialog(DialogKind::ExportPatch);
-        }
-        if init_clicked {
-            if patch.multi_mode {
-                patch.multi = MultiPatch::default();
-                let mw = patch.multi.to_words();
-                self.persist_patch_only(patch.clone());
-                self.shared.send(Control::SetMultiMode {
-                    enabled: true,
-                    multi_idx: patch.multi.index,
-                    multi_words: Box::new(mw),
-                });
-            } else {
-                self.init_patch(setter);
-            }
-        }
-
+            },
+        );
         at(
             ui,
             Rect::from_min_max(pos2(x0, 210.0), pos2(x1, 212.0)),
             rule,
         );
 
-        if patch.multi_mode {
+        if mode_switched {
+            self.library.managing = false;
+            self.library.close_questions();
+            let multi_words = Box::new(patch.multi.to_words());
+            self.persist_patch_only(patch.clone());
+            self.shared.send(Control::SetMultiMode {
+                enabled: patch.multi_mode,
+                multi_idx: patch.multi.index,
+                multi_words,
+            });
+        }
+        if let Some(id) = bank_chosen {
+            self.library.show(id);
+            if patch.multi_mode {
+                self.open(id);
+                // A Multi plays the Singles of its own bank, so it changes with the bank.
+                let index = patch.multi.index;
+                let words = self
+                    .library
+                    .shown_bank()
+                    .and_then(|b| b.presets.multis.get(usize::from(index)).copied())
+                    .unwrap_or_else(init_patch::multi);
+                patch.multi = MultiPatch::from_words(index, &words);
+                self.persist_patch_only(patch.clone());
+                self.shared.send(Control::SetMultiMode {
+                    enabled: true,
+                    multi_idx: index,
+                    multi_words: Box::new(words),
+                });
+            }
+        }
+        if manage_clicked {
+            self.library.managing = !managing;
+            self.library.bank_page = self.library.position(self.library.shown).unwrap_or(0) / ROWS;
+            self.library.close_questions();
+            self.notice = None;
+        }
+        if import_clicked {
+            self.open_file_dialog(DialogKind::ImportPatch);
+        }
+
+        if self.library.managing {
+            self.draw_bank_list(ui, x0);
+        } else if patch.multi_mode {
             self.draw_multi_editor(ui, x0, x1, patch);
         } else {
-            self.draw_single_browser(ui, x0, x1);
+            self.draw_patch_list(ui, x0);
+            self.draw_patch_panel(ui, setter);
         }
     }
 
-    fn draw_single_browser(&mut self, ui: &mut Ui, x0: f32, x1: f32) {
-        let span = x1 - x0;
-        let cur = self.shared.program_index.load(Ordering::Relaxed);
-        let skin = Skin::current(ui.ctx());
-
-        let mut bank_idx = usize::from(self.patch_bank_b);
-        let mut block = self.patch_block.min(3);
-        let block_labels = if self.patch_bank_b {
-            ["129–160", "161–192", "193–224", "225–256"]
+    /// The bank shown, or with `multi_mode` the one in the synth's memory, which plays the
+    /// Multis: the arrows, dragging, scrolling or typing a name choose another. Returns the
+    /// choice.
+    fn draw_bank_stepper(&self, ui: &mut Ui, multi_mode: bool) -> Option<Id> {
+        let shown = if multi_mode {
+            self.open_bank()
         } else {
-            ["001–032", "033–064", "065–096", "097–128"]
+            self.library.shown
         };
+        let banks = &self.library.banks;
+        let Some(now) = self.library.position(shown) else {
+            if banks.is_empty() {
+                ui.add(Label::sub("NONE YET"));
+                return None;
+            }
+            // The bank in memory is no longer in the library.
+            let first = ui.add(Button::new("OPEN THE FIRST BANK")).clicked();
+            return first.then(|| banks[0].id);
+        };
+        let index = |i: usize| i32::try_from(i).unwrap_or(0);
+        let bank = |v: i32| usize::try_from(v).ok().and_then(|i| banks.get(i));
+        let mut value = index(now);
+        if ui.add(Button::new("‹").width(32.0)).clicked() {
+            value -= 1;
+        }
+        draw_typed_pill(
+            ui,
+            "",
+            &mut value,
+            0,
+            index(banks.len() - 1),
+            index(now),
+            280.0,
+            &|v| bank(v).map_or_else(String::new, |b| b.name.clone()),
+            "bank",
+        );
+        if ui.add(Button::new("›").width(32.0)).clicked() {
+            value += 1;
+        }
+        bank(value).map(|b| b.id).filter(|&id| Some(id) != shown)
+    }
 
+    /// The Singles of the bank shown: a click selects one, a double click plays it.
+    fn draw_patch_list(&mut self, ui: &mut Ui, x0: f32) {
+        let open = self.open_bank();
+        let playing = self.shared.program_index.load(Ordering::Relaxed);
         at(
             ui,
-            Rect::from_min_size(pos2(x0, 224.0), vec2(span, 42.0)),
+            Rect::from_min_size(pos2(x0, 224.0), vec2(420.0, 42.0)),
             |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 20.0;
                     ui.add(Label::caption("FILTER"));
-                    ui.add(Field::editable(&mut self.patch_search).width(210.0));
                     if ui
-                        .add(
-                            Segment::new(&mut bank_idx, &["BANK A", "BANK B"])
-                                .caption("BANK")
-                                .gap(14.0),
-                        )
+                        .add(Field::editable(&mut self.library.search).width(210.0))
                         .changed()
                     {
-                        self.patch_bank_b = bank_idx == 1;
-                    }
-                    if ui
-                        .add(
-                            Segment::new(&mut block, &block_labels)
-                                .caption("PAGE")
-                                .gap(14.0),
-                        )
-                        .changed()
-                    {
-                        self.patch_block = block;
+                        self.library.page = 0;
                     }
                 });
             },
         );
+        let Some(bank) = self.library.shown_bank() else {
+            at(
+                ui,
+                Rect::from_min_size(pos2(x0, LIST_Y + 20.0), vec2(760.0, 120.0)),
+                |ui| {
+                    body(
+                        ui,
+                        "No banks yet. IMPORT adds them from .mid, .syx or .zip files. STORE keeps \
+                         the current sound in a bank of your own.",
+                    );
+                },
+            );
+            return;
+        };
+        let id = bank.id;
+        let needle = self.library.search.trim().to_uppercase();
+        let found: Vec<(u8, String, String)> = (0u8..=255)
+            .take(bank.presets.singles.len())
+            .map(|slot| (slot, slot_label(slot), bank.single_name(slot)))
+            .filter(|(_, label, name)| {
+                label.contains(&needle) || name.to_uppercase().contains(&needle)
+            })
+            .collect();
+        pager(
+            ui,
+            &mut self.library.page,
+            found.len().div_ceil(PATCHES_PER_PAGE),
+        );
+        let first = self.library.page * PATCHES_PER_PAGE;
+        let (mut select, mut load) = (None, None);
+        for (i, (slot, label, name)) in found.iter().skip(first).take(PATCHES_PER_PAGE).enumerate()
+        {
+            #[allow(clippy::cast_precision_loss)]
+            let min = pos2(
+                x0 + (i / ROWS) as f32 * 415.0,
+                LIST_Y + (i % ROWS) as f32 * ROW_H,
+            );
+            let rect = Rect::from_min_size(min, vec2(385.0, ROW_H));
+            let mut event = RowEvent::default();
+            at(ui, rect, |ui| {
+                event = TableRow::new(label, &[name], &[("", 10.0), ("", 100.0)])
+                    .selected(*slot == self.library.selected)
+                    .marked(open == Some(id) && *slot == playing)
+                    .show(ui);
+            });
+            if event.clicked {
+                select = Some(*slot);
+            }
+            if event.double_clicked {
+                load = Some(*slot);
+            }
+        }
+        if let Some(slot) = select.or(load) {
+            self.library.selected = slot;
+            self.library.storing = false;
+        }
+        if let Some(slot) = load {
+            self.load_preset(id, slot);
+        }
+    }
 
-        let names = self
-            .shared
-            .preset_names
+    /// What can be done with the patch selected, and with the current sound.
+    fn draw_patch_panel(&mut self, ui: &mut Ui, setter: &ParamSetter) {
+        panel_rule(ui);
+        let slot = self.library.selected;
+        let chosen = self
+            .library
+            .shown_bank()
+            .filter(|b| usize::from(slot) < b.presets.singles.len())
+            .map(|b| (b.id, b.name.to_uppercase(), b.single_name(slot)));
+        if let Some((id, bank, name)) = &chosen {
+            let mut load = false;
+            at(ui, panel(224.0, 200.0), |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.add(Label::caption(bank));
+                ui.add(Label::title(&slot_label(slot)).style(Type::PATCH_NUMBER.sized(64.0)));
+                ui.add(Label::title(name).style(Type::TITLE.sized(24.0)));
+                load = ui
+                    .add(Button::new("LOAD").strong(true).width(PANEL_W))
+                    .clicked();
+            });
+            if load {
+                self.load_preset(*id, slot);
+            }
+        }
+
+        let mut named = false;
+        at(ui, panel(460.0, 70.0), |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.add(Label::caption("CURRENT SOUND"));
+            named = ui
+                .add(Field::editable(&mut self.patch_name_buf).width(PANEL_W))
+                .changed();
+        });
+        if named {
+            self.name_current_sound();
+        }
+
+        if self.library.storing {
+            let over = chosen.map(|(id, _, name)| (id, slot, name));
+            self.draw_store_question(ui, over.as_ref());
+            return;
+        }
+        let [mut store, mut revert, mut init, mut export] = [false; 4];
+        at(ui, panel(544.0, 110.0), |ui| {
+            ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
+            ui.horizontal(|ui| {
+                store = ui.add(Button::new("STORE").width(158.0)).clicked();
+                revert = ui.add(Button::new("REVERT").width(158.0)).clicked();
+            });
+            ui.horizontal(|ui| {
+                init = ui.add(Button::new("INIT").width(158.0)).clicked();
+                export = ui.add(Button::new("EXPORT .SYX").width(158.0)).clicked();
+            });
+        });
+        at(ui, panel(672.0, 180.0), |ui| {
+            body(
+                ui,
+                "Double-click a patch to play it. Edits stay in your project until you STORE them \
+                 in a bank. On the hardware, an exported patch is stored as A·001.",
+            );
+        });
+        if store {
+            self.library.storing = true;
+        }
+        if revert {
+            let words = *self
+                .shared
+                .reference_words
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.apply_imported_patch_words(&words, setter);
+            self.notice = Some(("REVERTED TO LOADED PRESET".to_owned(), false));
+        }
+        if init {
+            self.init_patch(setter);
+        }
+        if export {
+            self.open_file_dialog(DialogKind::ExportPatch);
+        }
+    }
+
+    /// The name typed becomes the current sound's.
+    fn name_current_sound(&mut self) {
+        let name: String = self.patch_name_buf.chars().take(PATCH_NAME_LEN).collect();
+        self.patch_name_buf.clone_from(&name);
+        self.shared
+            .patch_name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone_from(&name);
+        let mut patch = self
+            .params
+            .persisted_patch
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let needle = self.patch_search.trim().to_uppercase();
+        patch.name = name;
+        self.commit_persisted_patch(patch);
+    }
 
-        let cols = 8;
-        let rows = 4;
-        let gap = 12.0;
-        let cell_w = (span - gap * (cols - 1) as f32) / cols as f32;
-        let cell_h = 124.0;
-        let start_y = 282.0;
-        let base_slot = if self.patch_bank_b { 128usize } else { 0usize } + self.patch_block * 32;
+    /// Asks where STORE puts the current sound: `over` the patch selected, or as a new one.
+    fn draw_store_question(&mut self, ui: &mut Ui, over: Option<&(Id, u8, String)>) {
+        let [mut replace, mut add, mut cancel] = [false; 3];
+        question(ui, 552.0, |ui| {
+            if let Some((_, slot, name)) = over {
+                body(ui, "Store over the patch selected, or keep both?");
+                let label = format!("REPLACE {} {}", slot_label(*slot), name.to_uppercase());
+                replace = ui.add(Button::new(&label).width(PANEL_W)).clicked();
+            } else {
+                body(ui, "Keep the current sound in a bank of your own?");
+            }
+            add = ui
+                .add(
+                    Button::new("ADD AS A NEW PATCH")
+                        .strong(true)
+                        .width(PANEL_W),
+                )
+                .clicked();
+            cancel = ui.add(Button::new("CANCEL").width(PANEL_W)).clicked()
+                || ui.input(|i| i.key_pressed(Key::Escape));
+        });
+        if cancel {
+            self.library.storing = false;
+        } else if add {
+            self.store_as_new();
+        } else if replace && let Some((id, slot, _)) = over {
+            self.store_in_slot(*id, *slot);
+        }
+    }
 
-        for r in 0..rows {
-            for c in 0..cols {
-                let slot_idx = base_slot + r * cols + c;
-                let prog = slot_idx as u8;
-                let rect = Rect::from_min_size(
-                    pos2(
-                        x0 + c as f32 * (cell_w + gap),
-                        start_y + r as f32 * (cell_h + gap),
-                    ),
-                    vec2(cell_w, cell_h),
-                );
-                let resp =
-                    ui.interact(rect, ui.id().with(("patch_cell_256", prog)), Sense::click());
-                let active = cur == prog;
-                let slot_name = names.get(slot_idx).map_or("Init Single", String::as_str);
-                let matches = needle.is_empty()
-                    || slot_name.to_uppercase().contains(&needle)
-                    || format!("{:03}", slot_idx + 1).contains(&needle);
-
-                let p = ui.painter();
-                if active {
-                    p.rect_filled(rect, CornerRadius::same(metrics::RADIUS_MD), skin.field());
-                }
-                p.rect_stroke(
-                    rect,
-                    CornerRadius::same(metrics::RADIUS_MD),
-                    Stroke::new(
-                        if active { 1.5_f32 } else { 1.0_f32 },
-                        if active {
-                            skin.accent
-                        } else if resp.hovered() {
-                            skin.ink_2()
-                        } else if matches {
-                            skin.line_hi()
-                        } else {
-                            skin.line()
-                        },
-                    ),
-                    StrokeKind::Inside,
-                );
-                let bank_ch = if slot_idx >= 128 { 'B' } else { 'A' };
-                paint_tracked(
-                    p,
-                    pos2(rect.left() + 12.0, rect.top() + 26.0),
-                    Align2::LEFT_CENTER,
-                    &format!("{bank_ch}·{:03}", (slot_idx % 128) + 1),
-                    Type::READOUT,
-                    if active {
-                        skin.accent
-                    } else if matches {
-                        skin.ink
-                    } else {
-                        skin.ink_off()
-                    },
-                );
-                paint_tracked(
-                    p,
-                    pos2(rect.left() + 12.0, rect.bottom() - 28.0),
-                    Align2::LEFT_CENTER,
-                    &slot_name.to_uppercase(),
-                    Type::SUBLABEL,
-                    if matches {
-                        skin.ink_2()
-                    } else {
-                        skin.ink_off()
-                    },
-                );
-
-                if resp.clicked() {
-                    self.shared.send(Control::SelectSinglePreset(prog));
-                }
+    /// The banks, in place of the patches: open, rename, reorder, export and remove them.
+    fn draw_bank_list(&mut self, ui: &mut Ui, x0: f32) {
+        panel_rule(ui);
+        let open = self.open_bank();
+        let banks = self.library.banks.len();
+        pager(ui, &mut self.library.bank_page, banks.div_ceil(ROWS));
+        let (mut select, mut show, mut moved) = (None, None, None);
+        let first = self.library.bank_page * ROWS;
+        for (row, (i, bank)) in self
+            .library
+            .banks
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(ROWS)
+            .enumerate()
+        {
+            #[allow(clippy::cast_precision_loss)]
+            let min = pos2(x0, LIST_Y + row as f32 * ROW_H);
+            let mut event = RowEvent::default();
+            at(ui, Rect::from_min_size(min, vec2(800.0, ROW_H)), |ui| {
+                let columns = [("", 10.0), ("", 66.0), ("", 420.0)];
+                event = TableRow::new(
+                    &(i + 1).to_string(),
+                    &[&bank.name, &contents(bank)],
+                    &columns,
+                )
+                .small_from(1)
+                .selected(self.library.shown == Some(bank.id))
+                .marked(open == Some(bank.id))
+                .reorder(i > 0, i + 1 < banks)
+                .show(ui);
+            });
+            if event.clicked {
+                select = Some(bank.id);
+            }
+            if event.double_clicked {
+                show = Some(bank.id);
+            }
+            if let Some(d) = event.moved {
+                moved = Some((bank.id, d < 0));
             }
         }
+        if let Some(id) = select
+            && self.library.shown != Some(id)
+        {
+            self.library.show(id);
+        }
+        if let Some(bank) = self.library.shown_bank().cloned()
+            && self.draw_bank_panel(ui, &bank)
+        {
+            show = Some(bank.id);
+        }
+        if let Some((id, up)) = moved {
+            self.change_library(None, |place| place.shift(id, up));
+        }
+        if let Some(id) = show {
+            self.library.managing = false;
+            self.library.show(id);
+            self.notice = None;
+        }
+    }
+
+    /// What can be done with `bank`, the one selected in the list. Returns whether to open it.
+    fn draw_bank_panel(&mut self, ui: &mut Ui, bank: &Bank) -> bool {
+        let id = bank.id;
+        let place = self.library.position(Some(id)).unwrap_or(0) + 1;
+        let (mut save, mut cancel) = (false, false);
+        at(ui, panel(224.0, 130.0), |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+            let total = self.library.banks.len();
+            ui.add(Label::caption(&format!("BANK {place} OF {total}")));
+            if let Some(name) = &mut self.library.renaming {
+                let field = ui.add(Field::editable(name).width(PANEL_W));
+                if name.chars().count() > banks::NAME_LEN {
+                    *name = name.chars().take(banks::NAME_LEN).collect();
+                }
+                save = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                cancel = ui.input(|i| i.key_pressed(Key::Escape));
+                if !field.has_focus() && !field.lost_focus() {
+                    field.request_focus();
+                }
+            } else {
+                ui.add(Label::title(&bank.name).style(Type::TITLE.sized(24.0)));
+            }
+            ui.add(Label::sub(&contents(bank)));
+        });
+
+        if self.library.removing == Some(id) {
+            let mut delete = false;
+            question(ui, 364.0, |ui| {
+                let patches = count(bank.presets.singles.len(), "PATCH").to_lowercase();
+                body(
+                    ui,
+                    &format!("Delete this bank and its {patches}? This cannot be undone."),
+                );
+                delete = ui.add(Button::new("DELETE BANK").width(PANEL_W)).clicked();
+                cancel = ui
+                    .add(Button::new("CANCEL").strong(true).width(PANEL_W))
+                    .clicked()
+                    || ui.input(|i| i.key_pressed(Key::Escape));
+            });
+            if cancel {
+                self.library.removing = None;
+            } else if delete {
+                let done = format!("DELETED {}", bank.name);
+                self.change_library(Some(done), |place| place.remove(id));
+            }
+            return false;
+        }
+
+        let [mut open, mut rename, mut export, mut remove] = [false; 4];
+        let renaming = self.library.renaming.is_some();
+        at(ui, panel(364.0, 110.0), |ui| {
+            ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
+            ui.horizontal(|ui| {
+                open = ui
+                    .add(Button::new("OPEN").strong(!renaming).width(158.0))
+                    .clicked();
+                let label = if renaming { "SAVE NAME" } else { "RENAME" };
+                rename = ui
+                    .add(Button::new(label).strong(renaming).width(158.0))
+                    .clicked();
+            });
+            ui.horizontal(|ui| {
+                export = ui.add(Button::new("EXPORT .SYX").width(158.0)).clicked();
+                remove = ui.add(Button::new("REMOVE").width(158.0)).clicked();
+            });
+        });
+        at(ui, panel(520.0, 260.0), |ui| {
+            ui.spacing_mut().item_spacing.y = 14.0;
+            body(
+                ui,
+                "The arrows set the order, also for the steps on HOME. Banks stay on this computer \
+                 and are there in every project.",
+            );
+            body(
+                ui,
+                "Removing a bank does not change Singles saved in projects. Multis play the \
+                 Singles of their bank, so they need it.",
+            );
+            body(
+                ui,
+                "On the hardware, an exported bank replaces the presets in memory.",
+            );
+        });
+        if cancel {
+            self.library.renaming = None;
+        } else if save || (rename && renaming) {
+            let name = self.library.renaming.take().unwrap_or_default();
+            self.change_library(None, |place| place.rename(id, &name));
+        } else if rename {
+            self.library.renaming = Some(bank.name.clone());
+        }
+        if export {
+            self.open_file_dialog(DialogKind::ExportBank(id));
+        }
+        if remove {
+            self.library.renaming = None;
+            self.library.removing = Some(id);
+        }
+        open
     }
 
     fn draw_multi_editor(
@@ -370,9 +615,15 @@ impl EditorUi {
                         patch.multi = MultiPatch::from_words(index, &words);
                         loaded_multi = Some(words);
                     }
-                    ui.add(Label::sub(
-                        "8-PART MULTITIMBRAL ALLOCATION · SINGLE PRG · MIDI CH · VOL · OUT · TRANSPOSE · PAN",
-                    ));
+                    let name = Field::editable(&mut patch.multi.name).width(210.0);
+                    if ui.add(name).changed() {
+                        patch.multi.name = patch.multi.name.chars().take(12).collect();
+                        multi_changed = true;
+                    }
+                    if ui.add(Button::new("INIT")).clicked() {
+                        patch.multi = MultiPatch::default();
+                        multi_changed = true;
+                    }
                 });
             },
         );
@@ -603,6 +854,76 @@ impl EditorUi {
                 multi_idx: m_idx,
                 multi_words: Box::new(mw),
             });
+        }
+    }
+}
+
+/// What a bank holds, in words.
+fn contents(bank: &Bank) -> String {
+    let singles = count(bank.presets.singles.len(), "SINGLE");
+    match bank.presets.multis.len() {
+        0 => singles,
+        n => format!("{singles} · {}", count(n, "MULTI")),
+    }
+}
+
+/// A part of the panel beside a list.
+fn panel(y: f32, h: f32) -> Rect {
+    Rect::from_min_size(pos2(PANEL_X, y), vec2(PANEL_W, h))
+}
+
+/// The line between a list and its panel.
+fn panel_rule(ui: &Ui) {
+    let line = Stroke::new(1.0_f32, Skin::current(ui.ctx()).line());
+    ui.painter().vline(PANEL_X - 26.0, 224.0..=856.0, line);
+}
+
+/// A framed question in the panel, from `y` down.
+fn question(ui: &mut Ui, y: f32, add: impl FnOnce(&mut Ui)) {
+    let mut asked = panel(y, 0.0);
+    at(ui, panel(y, 280.0), |ui| {
+        ui.spacing_mut().item_spacing.y = 14.0;
+        add(ui);
+        asked = ui.min_rect();
+    });
+    ui.painter().rect_stroke(
+        asked.expand(14.0),
+        CornerRadius::same(metrics::RADIUS_MD),
+        Stroke::new(1.0_f32, Skin::current(ui.ctx()).accent),
+        StrokeKind::Inside,
+    );
+}
+
+/// `‹ PAGE n OF m ›` over a list, stepping `page` (0-based).
+fn pager(ui: &mut Ui, page: &mut usize, pages: usize) {
+    *page = (*page).min(pages.saturating_sub(1));
+    if pages < 2 {
+        return;
+    }
+    let right = PANEL_X - 50.0;
+    let ink = Skin::current(ui.ctx()).ink_2();
+    let label = format!("PAGE {} OF {pages}", *page + 1);
+    ui.painter().text(
+        pos2(right - 100.0, 246.0),
+        Align2::CENTER_CENTER,
+        label,
+        zerosize_ui::text::resolve_in(ui.ctx(), zerosize_ui::text::mono(12.0)),
+        ink,
+    );
+    for (sign, x, step) in [("‹", right - 186.0, -1_isize), ("›", right - 14.0, 1)] {
+        let hit = Rect::from_center_size(pos2(x, 246.0), vec2(32.0, 36.0));
+        let clicked = ui
+            .interact(hit, ui.id().with(("page", step)), Sense::click())
+            .clicked();
+        ui.painter().text(
+            hit.center(),
+            Align2::CENTER_CENTER,
+            sign,
+            zerosize_ui::text::resolve_in(ui.ctx(), zerosize_ui::text::mono(22.0)),
+            ink,
+        );
+        if clicked {
+            *page = page.saturating_add_signed(step).min(pages - 1);
         }
     }
 }

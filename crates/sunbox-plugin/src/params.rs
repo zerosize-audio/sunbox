@@ -10,6 +10,7 @@ use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 use serde::{Deserialize, Serialize};
 
+use crate::banks;
 use crate::init_patch;
 use crate::patch_model::{MultiPatch, SingleDeepParams, pack_single_words};
 use crate::scale;
@@ -21,6 +22,8 @@ use crate::scale;
 #[serde(default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct PersistedPatch {
+    /// The bank of the library that is in the synth's memory.
+    pub bank: Option<banks::Id>,
     /// Active Single program index (`0..=255`).
     pub program: u8,
     /// Human-readable 12-char patch name.
@@ -66,6 +69,7 @@ pub struct PersistedPatch {
 impl Default for PersistedPatch {
     fn default() -> Self {
         Self {
+            bank: None,
             program: 0,
             name: "Init Single".to_owned(),
             words: if init_patch::is_known() {
@@ -688,7 +692,7 @@ impl SunboxParams {
 mod tests {
     use super::*;
     use crate::engine::extract_ccs_from_words;
-    use crate::os_files::{PresetFile, decode_preset_file};
+    use crate::os_files::decode_preset_file;
 
     fn repack(
         words: &[u16; 64],
@@ -823,8 +827,9 @@ mod tests {
             eprintln!("skipping: no local Sun20FactPresets.mid");
             return;
         };
-        let Ok(PresetFile::Bank(bank)) = decode_preset_file(&file) else {
-            panic!("factory presets must decode as a bank");
+        let found = decode_preset_file(&file).expect("factory presets decode");
+        let [bank] = &found.banks[..] else {
+            panic!("factory presets must decode as one bank");
         };
         assert_eq!((bank.singles.len(), bank.multis.len()), (256, 128));
         for (i, words) in bank.singles.iter().enumerate() {

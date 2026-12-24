@@ -14,7 +14,7 @@ pub struct Settings {
     pub firmware_path: Option<PathBuf>,
     /// Optional path to user-supplied external RCO Wave ROM (when `None`, uses built-in CC0 1.0 ROM).
     pub wave_rom_path: Option<PathBuf>,
-    /// Imported Single/Multi preset bank, loaded into NVRAM after every OS boot.
+    /// The one preset bank that versions up to 0.1.3 kept; see [`crate::banks`].
     pub preset_bank_path: Option<PathBuf>,
     /// Incoming DAW MIDI channel filter (`0` = Omni, `1..=16` = Ch 1..16).
     pub midi_channel: u8,

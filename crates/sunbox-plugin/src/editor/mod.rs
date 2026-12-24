@@ -11,6 +11,7 @@
     clippy::too_many_arguments
 )]
 
+mod library;
 mod pages_env_lfo;
 mod pages_filter;
 mod pages_patches;
@@ -22,7 +23,7 @@ pub mod snapshot;
 mod widgets;
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -34,15 +35,17 @@ use nih_plug_egui::create_egui_editor;
 use nih_plug_egui::egui::{self, CornerRadius, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use zerosize_ui::{
     AmountSlider, Button, Capsule, Field, Header, Icon, Knob, KnobSize, Label, Node, NodeLayout,
-    NodeState, Readout, Segment, Skin, Step, Switch, TabBar, Type, body, entry, faceplate, metrics,
+    NodeState, Readout, Segment, Skin, Switch, TabBar, Type, body, entry, faceplate, metrics,
     patch_stepper, rule, signal_chain,
 };
 
 use crate::analyzer::AnalyzerState;
+use crate::banks::Id;
 use crate::bg3d::{Bg3d, BgParams, BgView};
+use crate::editor::library::{LibraryView, slot_label};
 use crate::editor::widgets::{at, draw_typed_pill};
 use crate::engine::{Control, EngineStatus, RestorePatchPayload, Shared, extract_ccs_from_words};
-use crate::os_files::{self, PresetBank, PresetFile};
+use crate::os_files;
 use crate::params::{
     HOME_ENCODERS, NUM_CC_PARAMS, PARAM_CC, PARAM_DEFAULTS, PersistedPatch, SunboxParams,
 };
@@ -89,13 +92,26 @@ pub(super) enum DialogKind {
     ExportWaveRom,
     ImportPatch,
     ExportPatch,
+    ExportBank(Id),
 }
 
-type DialogFuture = Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>>;
+type DialogFuture = Pin<Box<dyn Future<Output = Vec<rfd::FileHandle>> + Send>>;
+
+/// Waits for the file chosen in a dialog that is already open.
+fn one(dialog: impl Future<Output = Option<rfd::FileHandle>> + Send + 'static) -> DialogFuture {
+    Box::pin(async { dialog.await.into_iter().collect() })
+}
 
 struct PendingDialog {
     kind: DialogKind,
     future: DialogFuture,
+}
+
+/// A file name for the export of what is called `name`.
+fn syx_file_name(name: &str) -> String {
+    let clean = name.replace(|c: char| !c.is_alphanumeric() && !" -_".contains(c), "_");
+    let clean = clean.trim();
+    format!("{}.syx", if clean.is_empty() { "sunbox" } else { clean })
 }
 
 /// Simple deterministic xorshift PRNG for patch randomization.
@@ -142,9 +158,7 @@ pub(super) struct EditorUi {
     pub(super) routing_slot: usize,
     pub(super) routing_subview: usize,
     pub(super) patch_name_buf: String,
-    pub(super) patch_search: String,
-    pub(super) patch_bank_b: bool,
-    pub(super) patch_block: usize,
+    library: LibraryView,
     pub(super) rom_bank: u8,
     pub(super) rom_wave: u8,
     pub(super) rom_import_mode: WaveImportMode,
@@ -190,9 +204,7 @@ impl EditorUi {
             routing_slot: 0,
             routing_subview: 0,
             patch_name_buf,
-            patch_search: String::new(),
-            patch_bank_b: false,
-            patch_block: 0,
+            library: LibraryView::default(),
             rom_bank: 0,
             rom_wave: 2,
             rom_import_mode: WaveImportMode::SingleCycle,
@@ -346,10 +358,10 @@ impl EditorUi {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         patch.program = prog;
+        patch.bank = self.open_bank();
         patch.unpack_from_words(&words);
         self.patch_name_buf.clone_from(&patch.name);
-        self.patch_bank_b = prog >= 128;
-        self.patch_block = usize::from(prog & 0x7F) / 32;
+        self.show_loaded_preset(prog);
         *self
             .params
             .persisted_patch
@@ -372,46 +384,46 @@ impl EditorUi {
         // `rfd::AsyncFileDialog::{pick_file,save_file}` creates and presents the macOS panel
         // eagerly when called. Wrapping it in a lazy `async` block would defer panel creation
         // into `poll_dialogs()` inside baseview's draw callback, crashing the DAW on macOS.
+        let file_name = match kind {
+            DialogKind::ExportBank(id) => syx_file_name(&self.bank_name(id)),
+            _ => syx_file_name(&self.patch_name_buf),
+        };
         let make = move || -> DialogFuture {
             match kind {
-                DialogKind::PickOs => Box::pin(
-                    rfd::AsyncFileDialog::new()
-                        .set_title("Choose the OS file (SUNOS_202.MID / .syx / .bin / .zip)")
-                        .add_filter("OS file", &["mid", "syx", "bin", "zip"])
-                        .pick_file(),
-                ),
-                DialogKind::PickWaveRom => Box::pin(
-                    rfd::AsyncFileDialog::new()
-                        .set_title("Choose Sunbox Waveset or Wave ROM (.mid / .syx / .zip / .bin)")
-                        .add_filter("Sunbox Waves", &["mid", "syx", "zip", "bin", "rom"])
-                        .pick_file(),
-                ),
-                DialogKind::ImportWav => Box::pin(
-                    rfd::AsyncFileDialog::new()
-                        .set_title("Import .WAV into Sunbox RCO Wave Flash")
-                        .add_filter("WAV Audio", &["wav"])
-                        .pick_file(),
-                ),
-                DialogKind::ExportWaveRom => Box::pin(
-                    rfd::AsyncFileDialog::new()
-                        .set_title("Export Custom 8-Bank Sunbox RCO Wave ROM (.bin)")
-                        .set_file_name("sunbox_custom_wave_rom.bin")
-                        .add_filter("Wave ROM", &["bin"])
-                        .save_file(),
-                ),
-                DialogKind::ImportPatch => Box::pin(
-                    rfd::AsyncFileDialog::new()
+                DialogKind::PickOs => one(rfd::AsyncFileDialog::new()
+                    .set_title("Choose the OS file (SUNOS_202.MID / .syx / .bin / .zip)")
+                    .add_filter("OS file", &["mid", "syx", "bin", "zip"])
+                    .pick_file()),
+                DialogKind::PickWaveRom => one(rfd::AsyncFileDialog::new()
+                    .set_title("Choose Sunbox Waveset or Wave ROM (.mid / .syx / .zip / .bin)")
+                    .add_filter("Sunbox Waves", &["mid", "syx", "zip", "bin", "rom"])
+                    .pick_file()),
+                DialogKind::ImportWav => one(rfd::AsyncFileDialog::new()
+                    .set_title("Import .WAV into Sunbox RCO Wave Flash")
+                    .add_filter("WAV Audio", &["wav"])
+                    .pick_file()),
+                DialogKind::ExportWaveRom => one(rfd::AsyncFileDialog::new()
+                    .set_title("Export Custom 8-Bank Sunbox RCO Wave ROM (.bin)")
+                    .set_file_name("sunbox_custom_wave_rom.bin")
+                    .add_filter("Wave ROM", &["bin"])
+                    .save_file()),
+                DialogKind::ImportPatch => {
+                    let dialog = rfd::AsyncFileDialog::new()
                         .set_title("Import Sunbox Presets (.mid / .syx / .zip)")
                         .add_filter("Sunbox Presets", &["mid", "syx", "zip", "bin"])
-                        .pick_file(),
-                ),
-                DialogKind::ExportPatch => Box::pin(
-                    rfd::AsyncFileDialog::new()
-                        .set_title("Export Sunbox Single Patch (.syx)")
-                        .set_file_name("sunbox_patch.syx")
-                        .add_filter("SysEx", &["syx"])
-                        .save_file(),
-                ),
+                        .pick_files();
+                    Box::pin(async { dialog.await.unwrap_or_default() })
+                }
+                DialogKind::ExportPatch => one(rfd::AsyncFileDialog::new()
+                    .set_title("Export Sunbox Single Patch (.syx)")
+                    .set_file_name(file_name)
+                    .add_filter("SysEx", &["syx"])
+                    .save_file()),
+                DialogKind::ExportBank(_) => one(rfd::AsyncFileDialog::new()
+                    .set_title("Export Sunbox Bank (.syx)")
+                    .set_file_name(file_name)
+                    .add_filter("SysEx", &["syx"])
+                    .save_file()),
             }
         };
 
@@ -437,7 +449,7 @@ impl EditorUi {
             return;
         }
 
-        let done: Option<(DialogKind, Option<PathBuf>)> = {
+        let done: Option<(DialogKind, Vec<PathBuf>)> = {
             let mut guard = self.dialog.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(pending) = guard.as_mut() else {
                 // Dispatched to the main queue; keep repainting until the future arrives.
@@ -446,11 +458,12 @@ impl EditorUi {
             };
             let mut cx = Context::from_waker(Waker::noop());
             match pending.future.as_mut().poll(&mut cx) {
-                Poll::Ready(handle) => {
+                Poll::Ready(handles) => {
                     let kind = pending.kind;
                     *guard = None;
                     self.dialog_in_flight.store(false, Ordering::Release);
-                    Some((kind, handle.map(|h| h.path().to_path_buf())))
+                    let paths = handles.iter().map(|h| h.path().to_path_buf());
+                    Some((kind, paths.collect()))
                 }
                 Poll::Pending => {
                     ctx.request_repaint_after(Duration::from_millis(100));
@@ -459,7 +472,10 @@ impl EditorUi {
             }
         };
 
-        let Some((kind, Some(path))) = done else {
+        let Some((kind, paths)) = done else {
+            return;
+        };
+        let Some(path) = paths.first().cloned() else {
             return;
         };
 
@@ -524,22 +540,7 @@ impl EditorUi {
             DialogKind::ExportWaveRom => {
                 self.shared.send(Control::ExportWaveRom(path));
             }
-            DialogKind::ImportPatch => match os_files::read_import_file(&path)
-                .and_then(|b| os_files::decode_preset_file(&b))
-            {
-                Ok(PresetFile::Bank(bank)) => self.import_preset_bank(bank, &data_dir),
-                Ok(PresetFile::Single(words)) => {
-                    self.apply_imported_patch_words(&words, setter);
-                    self.notice = Some((
-                        format!(
-                            "IMPORTED PATCH FROM {}",
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ),
-                        false,
-                    ));
-                }
-                Err(e) => self.notice = Some((e, true)),
-            },
+            DialogKind::ImportPatch => self.import_presets(&paths, setter),
             DialogKind::ExportPatch => {
                 let mut cur_patch = self
                     .params
@@ -559,33 +560,7 @@ impl EditorUi {
                     Err(e) => self.notice = Some((format!("EXPORT FAILED: {e}"), true)),
                 }
             }
-        }
-    }
-
-    /// Loads `bank` into the preset slots and keeps a copy on disk for later sessions. The patch
-    /// being edited stays as it is.
-    fn import_preset_bank(&mut self, bank: PresetBank, data_dir: &Path) {
-        let stored = match &self.settings.preset_bank_path {
-            Some(path) => PresetBank::load(path).unwrap_or_default(),
-            None => PresetBank::default(),
-        };
-        match stored.overlaid_with(&bank).save_to(data_dir) {
-            Ok(dest) => {
-                let (singles, multis) = (bank.singles.len(), bank.multis.len());
-                self.notice = Some((
-                    format!(
-                        "IMPORTED {singles} SINGLES, {multis} MULTIS · PICK ONE ON THE PATCHES PAGE"
-                    ),
-                    false,
-                ));
-                self.settings.preset_bank_path = Some(dest.clone());
-                self.persist_settings();
-                self.shared.send(Control::ImportPresetBank {
-                    bank: Box::new(bank),
-                    stored: dest,
-                });
-            }
-            Err(e) => self.notice = Some((format!("PRESET IMPORT FAILED: {e}"), true)),
+            DialogKind::ExportBank(id) => self.export_bank(id, &path),
         }
     }
 
@@ -806,15 +781,6 @@ impl EditorUi {
         self.persist_patch_only(patch);
     }
 
-    fn step_program(&mut self, dir: Step) {
-        let cur = self.shared.program_index.load(Ordering::Relaxed);
-        let next = match dir {
-            Step::Prev => cur.wrapping_sub(1),
-            Step::Next => cur.wrapping_add(1),
-        };
-        self.shared.send(Control::SelectSinglePreset(next));
-    }
-
     fn is_patch_modified(&self) -> bool {
         let stored = *self
             .shared
@@ -842,6 +808,7 @@ impl EditorUi {
     fn draw(&mut self, ctx: &egui::Context, setter: &ParamSetter) {
         scale::apply_zoom(ctx, &self.params.editor_state);
         self.poll_dialogs(ctx, setter);
+        self.sync_library();
         self.sync_loaded_preset(setter);
         self.refresh_status_line();
 
@@ -920,8 +887,7 @@ impl EditorUi {
 
     fn draw_header(&mut self, ui: &mut Ui, setter: &ParamSetter) {
         let prog = self.shared.program_index.load(Ordering::Relaxed);
-        let bank_ch = if prog >= 128 { 'B' } else { 'A' };
-        let prog_str = format!("{bank_ch}·{:03}", (prog % 128) + 1);
+        let prog_str = slot_label(prog);
         let voices = self.shared.active_voices.load(Ordering::Relaxed);
         let voices_str = format!("{voices}/8");
         let modified = self.is_patch_modified();
@@ -1055,10 +1021,10 @@ impl EditorUi {
     fn draw_home(&mut self, ui: &mut Ui, plate: Rect, setter: &ParamSetter) {
         let x0 = plate.left() + metrics::SPACE_10;
         let prog = self.shared.program_index.load(Ordering::Relaxed);
-        let bank_label = if prog >= 128 {
-            "SINGLE MODE · BANK B"
-        } else {
-            "SINGLE MODE · BANK A"
+        let half = if prog >= 128 { "BANK B" } else { "BANK A" };
+        let bank_label = match self.open_bank().map(|id| self.bank_name(id)) {
+            Some(name) if !name.is_empty() => format!("{} · {half}", name.to_uppercase()),
+            _ => format!("SINGLE MODE · {half}"),
         };
         let prog_num = format!("{:03}", (prog % 128) + 1);
         let patch_name = self
@@ -1085,7 +1051,7 @@ impl EditorUi {
             ui,
             Rect::from_min_size(Pos2::new(x0 + 140.0, 96.0), vec2(320.0, 20.0)),
             |ui| {
-                ui.add(Label::caption(bank_label));
+                ui.add(Label::caption(&bank_label));
             },
         );
         let mut stepped = None;
@@ -1627,6 +1593,7 @@ impl EditorUi {
             self.notice = Some(("RESTORED CC0 1.0 DEFAULT WAVE ROM".to_owned(), false));
         }
         if import_syx {
+            self.page = 6; // PATCHES tab
             self.open_file_dialog(DialogKind::ImportPatch);
         }
         if export_syx {
@@ -1663,6 +1630,11 @@ mod tests {
     use nih_plug::prelude::GuiContext;
     use nih_plug_egui::next_repaint;
 
+    use zerosize_ui::Step;
+
+    use crate::banks::Place;
+    use crate::os_files::PresetBank;
+
     struct DummyGuiContext;
     impl GuiContext for DummyGuiContext {
         fn plugin_api(&self) -> nih_plug::prelude::PluginApi {
@@ -1687,6 +1659,232 @@ mod tests {
             }
         }
         fn set_state(&self, _state: nih_plug::prelude::PluginState) {}
+    }
+
+    /// An editor over a library of its own, without an engine to answer it.
+    fn test_editor(name: &str) -> (EditorUi, Place) {
+        let data =
+            std::env::temp_dir().join(format!("sunbox-editor-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let place = Place {
+            data,
+            old_bank: None,
+        };
+        let settings = Settings {
+            bg3d_enabled: false,
+            ..Settings::default()
+        };
+        let shared = Arc::new(Shared::new(settings, place.clone()));
+        shared
+            .status
+            .store(EngineStatus::Running as u8, Ordering::Release);
+        let params = Arc::new(SunboxParams::default());
+        (EditorUi::new(params, shared), place)
+    }
+
+    /// A preset file with `n` Singles that differ from those of other `seed`s.
+    fn preset_file(place: &Place, name: &str, seed: u16, n: u16) -> PathBuf {
+        let path = place.data.join(name);
+        let singles = (0..n).map(|i| [seed + i; 64]).collect();
+        let presets = PresetBank {
+            singles,
+            multis: Vec::new(),
+        };
+        presets.save_to(&path).unwrap();
+        path
+    }
+
+    impl EditorUi {
+        /// What the editor told the engine, which then has done it.
+        fn sent(&self) -> Vec<String> {
+            let mut sent = Vec::new();
+            while let Some(control) = self.shared.controls.pop() {
+                sent.push(match control {
+                    Control::OpenBank { id, .. } => {
+                        *self.shared.open_bank.lock().unwrap() = Some(id);
+                        format!("open {}", self.bank_name(id))
+                    }
+                    Control::SelectSinglePreset(slot) => {
+                        self.shared.program_index.store(slot, Ordering::Relaxed);
+                        format!("select {slot}")
+                    }
+                    Control::StoreSinglePreset { slot, .. } => {
+                        self.shared.program_index.store(slot, Ordering::Relaxed);
+                        format!("store {slot}")
+                    }
+                    other => format!("{other:?}"),
+                });
+            }
+            sent
+        }
+    }
+
+    #[test]
+    fn home_steps_through_all_banks_in_their_order() {
+        let (mut ui, place) = test_editor("step");
+        let dummy = DummyGuiContext;
+        let setter = ParamSetter::new(&dummy);
+        let files = [
+            preset_file(&place, "One.syx", 0, 2),
+            preset_file(&place, "Two.syx", 10, 3),
+        ];
+        ui.import_presets(&files, &setter);
+        // The first bank there is goes into the synth at once.
+        assert_eq!(ui.sent(), ["open One"]);
+        ui.step_program(Step::Next);
+        assert_eq!(ui.sent(), ["select 1"]);
+        ui.step_program(Step::Next);
+        assert_eq!(ui.sent(), ["open Two", "select 0"]);
+        ui.step_program(Step::Prev);
+        assert_eq!(ui.sent(), ["open One", "select 1"]);
+        ui.step_program(Step::Prev);
+        ui.sent();
+        ui.step_program(Step::Prev);
+        assert_eq!(ui.sent(), ["open Two", "select 2"]);
+        std::fs::remove_dir_all(place.data).unwrap();
+    }
+
+    #[test]
+    fn patches_are_selected_loaded_and_managed_with_the_mouse() {
+        let (mut ui, place) = test_editor("mouse");
+        let dummy = DummyGuiContext;
+        let setter = ParamSetter::new(&dummy);
+        let files = [
+            preset_file(&place, "One.syx", 0, 30),
+            preset_file(&place, "Two.syx", 100, 30),
+        ];
+        ui.import_presets(&files, &setter);
+        ui.sent();
+        ui.page = 6;
+        let ctx = egui::Context::default();
+        zerosize_ui::install(&ctx, crate::SUNBOX_SKIN);
+        scale::configure(&ctx);
+        let mut time = 0.0;
+        let mut click = |ui: &mut EditorUi, x: f32, y: f32, times: usize, typed: &str| {
+            let at = pos2(x, y);
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let mut frames = vec![vec![], vec![egui::Event::PointerMoved(at)]];
+            for _ in 0..times {
+                frames.extend([vec![button(true)], vec![button(false)]]);
+            }
+            frames.push(typed.chars().map(|c| egui::Event::Text(c.into())).collect());
+            time += 1.0;
+            for events in frames {
+                time += 0.02;
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        vec2(metrics::CANVAS_W, metrics::CANVAS_H),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..egui::RawInput::default()
+                };
+                let _ = ctx.run(raw, |c| ui.draw(c, &setter));
+            }
+        };
+
+        // A click on the third row selects it, LOAD plays it; a double click does both.
+        click(&mut ui, 200.0, 400.0, 1, "");
+        assert_eq!((ui.library.selected, ui.sent().len()), (2, 0));
+        click(&mut ui, 1060.0, 387.0, 1, "");
+        assert_eq!(ui.sent(), ["select 2"]);
+        click(&mut ui, 200.0, 448.0, 2, "");
+        assert_eq!(ui.sent(), ["select 3"]);
+
+        // MANAGE, the second bank, OPEN: its patches are listed, the sound stays.
+        click(&mut ui, 980.0, 174.0, 1, "");
+        assert!(ui.library.managing);
+        click(&mut ui, 200.0, 352.0, 1, "");
+        click(&mut ui, 980.0, 382.0, 1, "");
+        assert!(!ui.library.managing);
+        assert_eq!(ui.library.shown_bank().unwrap().name, "Two");
+        assert_eq!(ui.sent(), Vec::<String>::new());
+        click(&mut ui, 200.0, 304.0, 2, "");
+        assert_eq!(ui.sent(), ["open Two", "select 0"]);
+
+        // The current sound's name can be typed, up to the 12 characters the synth keeps.
+        ui.patch_name_buf.clear();
+        click(&mut ui, 1060.0, 504.0, 1, "Brass Section 9");
+        let name = ui.params.persisted_patch.lock().unwrap().name.clone();
+        assert_eq!(
+            (&*name, &*ui.patch_name_buf),
+            ("Brass Sectio", "Brass Sectio")
+        );
+        ui.sent();
+
+        // STORE asks first and changes nothing by itself.
+        let before = place.load().banks;
+        click(&mut ui, 980.0, 556.0, 1, "");
+        assert!(ui.library.storing);
+        assert_eq!(place.load().banks, before);
+        ui.library.storing = false;
+
+        // The arrows beside BANK list another bank; with MULTI they also open it.
+        click(&mut ui, 348.0, 178.0, 1, "");
+        assert_eq!(ui.library.shown_bank().unwrap().name, "One");
+        assert_eq!(ui.sent(), Vec::<String>::new());
+        click(&mut ui, 218.0, 178.0, 1, "");
+        assert!(ui.params.persisted_patch.lock().unwrap().multi_mode);
+        ui.sent();
+        click(&mut ui, 348.0, 178.0, 1, "");
+        let sent = ui.sent();
+        assert_eq!(sent[0], "open One");
+        assert!(sent[1].starts_with("SetMultiMode"), "{sent:?}");
+        std::fs::remove_dir_all(place.data).unwrap();
+    }
+
+    #[test]
+    fn storing_writes_the_library_and_the_synth() {
+        let (mut ui, place) = test_editor("store");
+        let dummy = DummyGuiContext;
+        let setter = ParamSetter::new(&dummy);
+        ui.import_presets(&[preset_file(&place, "One.syx", 0, 5)], &setter);
+        ui.sent();
+        let id = ui.open_bank().unwrap();
+        ui.store_in_slot(id, 3);
+        assert_eq!(ui.sent(), ["open One", "store 3"]);
+        let singles = place.load().banks[0].presets.singles.clone();
+        assert_eq!(singles[2], [2; 64]);
+        assert_ne!(singles[3], [3; 64]);
+        assert_eq!(ui.params.persisted_patch.lock().unwrap().program, 3);
+        // Kept as a new patch, it replaces none.
+        ui.params.persisted_patch.lock().unwrap().name = "Another".to_owned();
+        ui.store_as_new();
+        assert_eq!(ui.sent(), ["open SINGLES", "store 0"]);
+        let banks = place.load().banks;
+        assert_eq!(banks[0].presets.singles, singles);
+        assert_eq!(banks[1].single_name(0), "Another");
+        ui.sync_library();
+        let saved = ui.params.persisted_patch.lock().unwrap().bank;
+        assert_eq!(saved, Some(banks[1].id), "the project remembers its bank");
+        std::fs::remove_dir_all(place.data).unwrap();
+    }
+
+    #[test]
+    fn a_removed_bank_leaves_the_sound_alone() {
+        let (mut ui, place) = test_editor("remove");
+        let dummy = DummyGuiContext;
+        let setter = ParamSetter::new(&dummy);
+        let files = [
+            preset_file(&place, "One.syx", 0, 2),
+            preset_file(&place, "Two.syx", 10, 3),
+        ];
+        ui.import_presets(&files, &setter);
+        ui.sent();
+        let id = ui.open_bank().unwrap();
+        place.remove(id).unwrap();
+        ui.sync_library();
+        assert_eq!(ui.sent(), Vec::<String>::new());
+        assert_eq!(ui.bank_name(id), "");
+        ui.step_program(Step::Next);
+        assert_eq!(ui.sent(), ["open Two", "select 0"]);
+        std::fs::remove_dir_all(place.data).unwrap();
     }
 
     #[test]
@@ -1715,15 +1913,7 @@ mod tests {
         scale::configure(&ctx);
         assert_eq!(Skin::current(&ctx), crate::SUNBOX_SKIN);
 
-        let params = Arc::new(SunboxParams::default());
-        let shared = Arc::new(Shared::new(Settings {
-            bg3d_enabled: false,
-            ..Settings::default()
-        }));
-        shared
-            .status
-            .store(EngineStatus::Running as u8, Ordering::Release);
-        let mut ui_state = EditorUi::new(params, shared);
+        let (mut ui_state, place) = test_editor("pages");
         let dummy = DummyGuiContext;
         let setter = ParamSetter::new(&dummy);
 
@@ -1763,6 +1953,29 @@ mod tests {
                 "routing subview {sub} emitted no shapes"
             );
         }
+
+        // Patches with banks: a list, the bank list, and the questions before a change
+        ui_state.page = 6;
+        ui_state.import_presets(&[preset_file(&place, "Set.syx", 0, 200)], &setter);
+        for step in 0..4 {
+            match step {
+                1 => ui_state.library.storing = true,
+                2 => ui_state.library.managing = true,
+                3 => ui_state.library.removing = ui_state.library.shown,
+                _ => {}
+            }
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    vec2(metrics::CANVAS_W, metrics::CANVAS_H),
+                )),
+                time: Some(2.5 + f64::from(step) * 0.1),
+                ..egui::RawInput::default()
+            };
+            let out = ctx.run(raw, |c| ui_state.draw(c, &setter));
+            assert!(!out.shapes.is_empty(), "patches step {step} is empty");
+        }
+        std::fs::remove_dir_all(place.data).unwrap();
 
         // Patches Multi mode
         ui_state.page = 6;

@@ -86,6 +86,17 @@ impl SnapshotGui {
         self.ui.routing_subview = subview.min(2);
     }
 
+    /// Shows the list of banks on the `PATCHES` page instead of a bank's patches.
+    pub fn set_managing_banks(&mut self, managing: bool) {
+        self.ui.library.managing = managing;
+    }
+
+    /// Shows the question STORE asks on the `PATCHES` page, or the one before a bank is removed.
+    pub fn set_asking(&mut self, asking: bool) {
+        self.ui.library.storing = asking;
+        self.ui.library.removing = self.ui.library.shown.filter(|_| asking);
+    }
+
     /// Toggles `PATCHES` page between Single (`false`) and 8-Part Multi (`true`) mode.
     pub fn set_multi_mode(&mut self, multi: bool) {
         self.ui

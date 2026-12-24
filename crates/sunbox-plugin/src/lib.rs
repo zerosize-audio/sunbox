@@ -3,6 +3,7 @@
 #![allow(clippy::doc_markdown)]
 
 pub mod analyzer;
+pub mod banks;
 pub mod bg3d;
 pub mod editor;
 pub mod engine;
@@ -48,7 +49,8 @@ impl Default for SunboxPlugin {
         let loaded_settings = settings::load();
         init_patch::load(&loaded_settings);
         let params = Arc::new(SunboxParams::default());
-        let worker = EngineWorker::spawn(loaded_settings);
+        let library = banks::Place::of_user(&loaded_settings);
+        let worker = EngineWorker::spawn(loaded_settings, library);
         let last_cc_values = params.snapshot_cc_values();
         let last_extra_cc = params.extra_cc_params().map(|(_, p)| p.value());
         Self {
