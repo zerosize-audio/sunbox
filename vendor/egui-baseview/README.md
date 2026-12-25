@@ -36,3 +36,8 @@ are given to egui in zoomed points, and the frame is drawn at egui's own pixels 
 A repaint asked for after a delay is counted from the last painted pass. Every frame runs a
 pass that asks anew, and upstream starts the delay over each time, so on a display faster than
 the delay the repaint never comes and an idle animation stands still.
+
+Three more changes, from VXT, keep the resize grip under the pointer: a drag keeps its pointer
+when it leaves the window, which macOS reports as the cursor leaving; the pointer is given to egui
+again when the zoom changes; and a pass in which the window or zoom changed is laid out again
+before it is painted.
