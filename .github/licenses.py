@@ -21,7 +21,8 @@ for package in sorted(meta["packages"], key=lambda p: (p["name"], p["version"]))
     label = f"{package['name']} {package['version']} ({package['license'] or 'see below'})"
     folder = pathlib.Path(package["manifest_path"]).parent
     found = [f for f in sorted(folder.rglob("*")) if f.is_file() and NAME.search(f.name)]
-    found = [f for f in found if f.suffix not in SKIP]
+    # The Audio Unit's wrapper brings the VST3 SDK, which is not built in.
+    found = [f for f in found if f.suffix not in SKIP and "vst3sdk" not in f.parts]
     # A package within a workspace may leave its license at the root.
     if not found and folder.parent.parent.name not in ("src", "registry"):
         found = [f for f in sorted(folder.parent.iterdir()) if f.is_file() and NAME.search(f.name)]

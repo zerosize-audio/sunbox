@@ -5,7 +5,7 @@ set -euo pipefail
 #   1. Clean-repo BYO OS/ROM audit
 #   2. Full workspace release tests
 #   3. Optional Sculta strict watertight re-check
-#   4. Bundle VST3 & CLAP via xtask, ad-hoc codesign on macOS, and optionally install locally
+#   4. Bundle VST3 & CLAP (& AU on macOS) via xtask, ad-hoc codesign on macOS, and optionally install locally
 
 INSTALL=0
 PLUGIN_CRATE="sunbox-plugin"
@@ -42,19 +42,24 @@ if [[ -n "$PLUGIN_CRATE" ]]; then
   if [[ "$(uname -s)" == "Darwin" && -n "$BUNDLE_NAME" ]]; then
     VST3="target/bundled/${BUNDLE_NAME}.vst3"
     CLAP="target/bundled/${BUNDLE_NAME}.clap"
-    if [[ -d "$VST3" && -d "$CLAP" ]]; then
-      echo "==> Codesigning $VST3 and $CLAP"
-      codesign --force --deep --sign - "$VST3" "$CLAP"
-      codesign -v "$VST3" "$CLAP"
+    AU="target/bundled/${BUNDLE_NAME}.component"
+    if [[ -d "$VST3" && -d "$CLAP" && -d "$AU" ]]; then
+      echo "==> Codesigning $VST3, $CLAP and $AU"
+      codesign --force --deep --sign - "$VST3" "$CLAP" "$AU"
+      codesign -v "$VST3" "$CLAP" "$AU"
       if [[ "$INSTALL" -eq 1 ]]; then
-        mkdir -p "$HOME/Library/Audio/Plug-Ins/VST3" "$HOME/Library/Audio/Plug-Ins/CLAP"
-        rm -rf "$HOME/Library/Audio/Plug-Ins/VST3/${BUNDLE_NAME}.vst3" \
-               "$HOME/Library/Audio/Plug-Ins/CLAP/${BUNDLE_NAME}.clap"
-        cp -R "$VST3" "$HOME/Library/Audio/Plug-Ins/VST3/"
-        cp -R "$CLAP" "$HOME/Library/Audio/Plug-Ins/CLAP/"
-        codesign -v "$HOME/Library/Audio/Plug-Ins/VST3/${BUNDLE_NAME}.vst3" \
-                    "$HOME/Library/Audio/Plug-Ins/CLAP/${BUNDLE_NAME}.clap"
-        echo "Installed locally to ~/Library/Audio/Plug-Ins/{VST3,CLAP}/"
+        PLUG_INS="$HOME/Library/Audio/Plug-Ins"
+        mkdir -p "$PLUG_INS/VST3" "$PLUG_INS/CLAP" "$PLUG_INS/Components"
+        rm -rf "$PLUG_INS/VST3/${BUNDLE_NAME}.vst3" \
+               "$PLUG_INS/CLAP/${BUNDLE_NAME}.clap" \
+               "$PLUG_INS/Components/${BUNDLE_NAME}.component"
+        cp -R "$VST3" "$PLUG_INS/VST3/"
+        cp -R "$CLAP" "$PLUG_INS/CLAP/"
+        cp -R "$AU" "$PLUG_INS/Components/"
+        codesign -v "$PLUG_INS/VST3/${BUNDLE_NAME}.vst3" \
+                    "$PLUG_INS/CLAP/${BUNDLE_NAME}.clap" \
+                    "$PLUG_INS/Components/${BUNDLE_NAME}.component"
+        echo "Installed locally to ~/Library/Audio/Plug-Ins/{VST3,CLAP,Components}/"
       fi
     fi
   fi

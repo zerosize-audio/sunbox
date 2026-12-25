@@ -92,7 +92,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/sunbox-plugin/Cargo.toml)
-          for bundle in target/bundled/sunbox.{vst3,clap}; do
+          for bundle in target/bundled/sunbox.{vst3,clap,component}; do
             # The bundler writes 1.0.0 whatever the version is.
             plutil -replace CFBundleShortVersionString -string "$version" "$bundle/Contents/Info.plist"
             plutil -replace CFBundleVersion -string "$version" "$bundle/Contents/Info.plist"
@@ -111,13 +111,18 @@ jobs:
             python3 .github/load_bundles.py target/bundled
           fi
 
+      - name: Check the Audio Unit
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        run: .github/check_au.sh
+
       # The manager app (github.com/zerosize-audio/manager) finds a system by this file name.
       - name: Pack
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/sunbox-plugin/Cargo.toml)
           dir="Sunbox-$version-${{ matrix.name }}"
           mkdir -p "dist/$dir"
-          cp -R target/bundled/sunbox.{vst3,clap} LICENSE-MIT LICENSE-APACHE "dist/$dir/"
+          cp -R target/bundled/sunbox.* LICENSE-MIT LICENSE-APACHE "dist/$dir/"
           cp ".github/install/${{ matrix.name }}.txt" "dist/$dir/INSTALL.txt"
           cp .github/install/GPL-3.0.txt "dist/$dir/"
           python3 .github/licenses.py "dist/$dir/THIRD-PARTY.txt"

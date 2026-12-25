@@ -1,10 +1,10 @@
 [package]
 name = "sunbox-plugin"
-version = "0.1.5"
+version = "0.1.6"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Sunbox VST3 / CLAP instrument plugin built on zerosize-ui and sunbox-core"
+description = "Sunbox VST3 / CLAP / AU instrument plugin built on zerosize-ui and sunbox-core"
 
 [lib]
 crate-type = ["cdylib", "lib"]
@@ -23,6 +23,8 @@ rfd = "0.15"
 [target.'cfg(target_os = "macos")'.dependencies]
 # Dispatch native file dialogs on the main queue outside baseview's draw callback.
 dispatch2 = "0.3"
+# The Audio Unit, around the CLAP. Older versions refuse to resize the window.
+clap-wrapper = { version = "0.18", default-features = false, features = ["auv2", "parallel"] }
 
 [dev-dependencies]
 png = "0.17"

@@ -22,3 +22,6 @@ newer compilers report as an unused import; CI builds with warnings as errors.
 `src/wrapper/vst3/{view,wrapper}.rs` allow `semicolon_in_expressions_from_non_local_macros`:
 the external `vst3_com` `#[VST3]` macro emits a trailing semicolon in expression position,
 which Rust 1.100 warns about.
+
+The CLAP wrapper asks the host to read the parameter values again after it has loaded a saved
+state (a fix from digicore). Without it, an Audio Unit host went on showing the old values.

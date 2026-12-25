@@ -495,6 +495,15 @@ version = "0.5.0"
 source = "git+https://github.com/micahrj/clap-sys.git?rev=25d7f53fdb6363ad63fbd80049cb7a42a97ac156#25d7f53fdb6363ad63fbd80049cb7a42a97ac156"
 
 [[package]]
+name = "clap-wrapper"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5696bc5ff1982efbc17fd7d3d55f7824d9e2ca279f0a9c3e3f2b8d7b03f16fc3"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "clipboard-win"
 version = "5.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2461,8 +2470,9 @@ dependencies = [
 
 [[package]]
 name = "sunbox-plugin"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
+ "clap-wrapper",
  "crossbeam-queue",
  "dispatch2",
  "nih_plug",

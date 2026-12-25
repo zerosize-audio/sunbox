@@ -4,7 +4,7 @@
 
 ![The HOME page](docs/media/home.png)
 
-Sunbox is a VST3 and CLAP plugin that emulates the JoMoX SunSyn. It recreates the synth's two processors (the PIC17C44 that runs the OS and the TMS320C25 that plays the wavetables), so JoMoX's own OS boots inside it and runs the voices. The analog parts, from the VCOs to the filter and VCA, are modelled. The plugin ships none of JoMoX's code: you give it the OS update from JoMoX's website, and it runs that.
+Sunbox is a VST3 and CLAP plugin, and an Audio Unit on macOS, that emulates the JoMoX SunSyn. It recreates the synth's two processors (the PIC17C44 that runs the OS and the TMS320C25 that plays the wavetables), so JoMoX's own OS boots inside it and runs the voices. The analog parts, from the VCOs to the filter and VCA, are modelled. The plugin ships none of JoMoX's code: you give it the OS update from JoMoX's website, and it runs that.
 
 It isn't finished. The digital side runs the original code, but some analog settings, such as modulation strength and filter drive, are still estimates. Expect patches to come close to the hardware rather than match it.
 
@@ -23,20 +23,22 @@ The plugins go to your own plugin folders, so you don't need administrator right
 
 ### By hand
 
-The [latest release](https://github.com/zerosize-audio/sunbox/releases/latest) has a zip for each system, with both plugins and an `INSTALL.txt`.
+The [latest release](https://github.com/zerosize-audio/sunbox/releases/latest) has a zip for each system, with the VST3, the CLAP and an `INSTALL.txt`. The one for macOS also has an Audio Unit (`sunbox.component`) for Logic Pro and GarageBand. You need only the format your DAW uses.
 
 | System | File | Put the plugins in |
 | --- | --- | --- |
-| macOS 11 or newer, Apple silicon or Intel | `Sunbox-…-macos-universal.zip` | `~/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/CLAP` |
+| macOS 11 or newer, Apple silicon or Intel | `Sunbox-…-macos-universal.zip` | `Components` (Audio Unit), `VST3` and `CLAP` in `~/Library/Audio/Plug-Ins` |
 | Windows, 64-bit | `Sunbox-…-windows-x86_64.zip` | `C:\Program Files\Common Files\VST3` and `C:\Program Files\Common Files\CLAP` |
 | Linux, x86-64 | `Sunbox-…-linux-x86_64.zip` | `~/.vst3` and `~/.clap` |
 
 You can also [build the plugins yourself](#building).
 
-The macOS build isn't notarized. If your DAW refuses to load it, clear the download flag once:
+The macOS build isn't notarized. If your DAW refuses to load it, clear the download flag of the format you use:
 
 ```sh
-xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/sunbox.vst3 ~/Library/Audio/Plug-Ins/CLAP/sunbox.clap
+xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/sunbox.component
+xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/sunbox.vst3
+xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/CLAP/sunbox.clap
 ```
 
 ## Get the OS
@@ -100,7 +102,7 @@ You need Rust 1.97 or newer.
 ```sh
 git clone https://github.com/zerosize-audio/sunbox.git
 cd sunbox
-cargo xtask bundle sunbox-plugin --release    # target/bundled/sunbox.{vst3,clap}
+cargo xtask bundle sunbox-plugin --release    # target/bundled/sunbox.{vst3,clap}, plus .component on macOS
 ```
 
 On Linux you also need the usual X11, Wayland and OpenGL headers:
@@ -109,7 +111,7 @@ On Linux you also need the usual X11, Wayland and OpenGL headers:
 sudo apt install libgl-dev libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxkbcommon-x11-dev libwayland-dev
 ```
 
-On macOS, `cargo xtask bundle-universal sunbox-plugin --release` builds for both kinds of Mac, and `scripts/verify_gate.sh --install` runs the tests, then builds, signs and installs both plugins for the Mac you're on.
+On macOS, `cargo xtask bundle-universal sunbox-plugin --release` builds for both kinds of Mac, and `scripts/verify_gate.sh --install` runs the tests, then builds, signs and installs all three formats for the Mac you're on.
 
 To run the tests and measure the speed without a DAW:
 
@@ -130,6 +132,6 @@ To release, set the version in `crates/sunbox-plugin/Cargo.toml` and push notes 
 
 ## License and credits
 
-The code is [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer, and the built-in waves are CC0. The libraries in `vendor/` keep their own licenses (ISC and MIT). The plugins link [vst3-sys](https://github.com/RustAudio/vst3-sys), which is GPL-3.0, and both formats come from the same binary, so the built VST3 and CLAP are under the GPL-3.0 as a whole. The VCOs use [cb-spmp](https://github.com/zerosize-audio/cb-spmp), the filter and VCA [exco](https://github.com/zerosize-audio/exco), and the editor [zerosize-ui](https://github.com/zerosize-audio/ui). Plugin framework: [nih-plug](https://github.com/robbert-vdh/nih-plug).
+The code is [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer, and the built-in waves are CC0. The libraries in `vendor/` keep their own licenses (ISC and MIT). The plugins link [vst3-sys](https://github.com/RustAudio/vst3-sys), which is GPL-3.0, and all formats come from the same binary, so the built plugins are under the GPL-3.0 as a whole. The VCOs use [cb-spmp](https://github.com/zerosize-audio/cb-spmp), the filter and VCA [exco](https://github.com/zerosize-audio/exco), and the editor [zerosize-ui](https://github.com/zerosize-audio/ui). Plugin framework: [nih-plug](https://github.com/robbert-vdh/nih-plug). Audio Unit: [clap-wrapper](https://github.com/free-audio/clap-wrapper), with Apple's AudioUnitSDK.
 
 Sunbox is an independent project. It isn't made, endorsed or supported by JoMoX, so please don't ask them for help with it. JoMoX and SunSyn are names of JoMoX El. Musikinstrumente GmbH, used here only to say what the plugin emulates. The OS, presets and waves are JoMoX's copyright: get them from JoMoX's website and don't redistribute them, with this plugin or without it. VST is a trademark of Steinberg Media Technologies GmbH.

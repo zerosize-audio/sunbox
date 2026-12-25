@@ -1,10 +1,15 @@
 SUNBOX FOR macOS 11 OR NEWER, INTEL AND APPLE SILICON
 
-1. Copy sunbox.vst3 to ~/Library/Audio/Plug-Ins/VST3 and sunbox.clap to
-   ~/Library/Audio/Plug-Ins/CLAP. One of them is enough.
+1. Copy the format your host uses. One of them is enough:
+
+   sunbox.component  ~/Library/Audio/Plug-Ins/Components  (Logic, GarageBand)
+   sunbox.vst3       ~/Library/Audio/Plug-Ins/VST3
+   sunbox.clap       ~/Library/Audio/Plug-Ins/CLAP
+
 2. The plugins are not notarized by Apple, so macOS blocks them once they are
    downloaded. To allow them, run this in Terminal:
 
+   xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/sunbox.component
    xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/sunbox.vst3
    xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/CLAP/sunbox.clap
 
@@ -16,7 +21,7 @@ https://github.com/zerosize-audio/sunbox#get-the-os
 
 LICENSES
 Sunbox's source is MIT or Apache-2.0: https://github.com/zerosize-audio/sunbox
-Both plugins contain VST3 bindings under the GPL, so as built files they are
+All three contain VST3 bindings under the GPL, so as built files they are
 under the GPL 3 as a whole (GPL-3.0.txt). THIRD-PARTY.txt lists what else is
 built in.
 

@@ -280,6 +280,8 @@ impl Vst3Plugin for SunboxPlugin {
 
 nih_export_clap!(SunboxPlugin);
 nih_export_vst3!(SunboxPlugin);
+#[cfg(target_os = "macos")]
+clap_wrapper::export_auv2!();
 
 /// The MIDI bytes the synth expects for a host event, and how many of the three are used.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
