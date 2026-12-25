@@ -65,8 +65,8 @@ const MAX_ANGLE: f64 = 1.0;
 
 /// The solver behind all eight filters and VCAs: voices 1 to 4 are computed together, and 5 to 8.
 ///
-/// A quartet takes nearly as long for one voice as for four. The firmware hands out voices in
-/// turn, so notes that sound together mostly share one.
+/// Three voices of a quartet take as long as four. One or two take less, because it then computes each
+/// by itself, so a voice has to sleep as soon as it is silent.
 #[derive(Debug, Clone)]
 pub struct FilterBank {
     quartets: [Quartet; NUM_VOICES / LANES],

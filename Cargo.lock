@@ -862,7 +862,7 @@ dependencies = [
 [[package]]
 name = "exco"
 version = "0.1.0"
-source = "git+https://github.com/zerosize-audio/exco.git?branch=main#62c2b8ebc525a1885153dc0c342f7d41c0f70b29"
+source = "git+https://github.com/zerosize-audio/exco.git?branch=main#866b1b96a3554eacab17424a6ffc8c8a48c57eaa"
 
 [[package]]
 name = "fastrand"
