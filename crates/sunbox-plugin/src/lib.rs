@@ -25,7 +25,7 @@ use nih_plug::prelude::*;
 use zerosize_ui::Skin;
 
 use crate::engine::{Control, EngineWorker, RestorePatchPayload, Shared};
-use crate::params::{NUM_CC_PARAMS, PARAM_CC, SunboxParams};
+use crate::params::{NUM_CC_PARAMS, PARAM_CC, PersistedPatch, SunboxParams};
 use crate::resampler::CubicHermiteResampler;
 
 /// Light-orange colorway for Sunbox:
@@ -41,7 +41,41 @@ pub struct SunboxPlugin {
     resampler: CubicHermiteResampler,
     last_cc_values: [i32; NUM_CC_PARAMS],
     last_extra_cc: [i32; 5],
-    restored_from_daw: bool,
+    host_state: HostState,
+}
+
+/// The patch and knobs that the synth last took over from the plugin's saved state.
+#[derive(Default)]
+struct HostState(Option<(PersistedPatch, [i32; NUM_CC_PARAMS], [i32; 5])>);
+
+impl HostState {
+    /// What the synth has to load, if the saved state is not the one it took over last.
+    ///
+    /// Settings that came over MIDI are not in the saved state, so an unchanged one must not be
+    /// loaded over them when the host only changes its sample rate or buffer size.
+    fn newly_loaded(&mut self, params: &SunboxParams) -> Option<RestorePatchPayload> {
+        let patch = {
+            let mut patch = params
+                .persisted_patch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            patch.adopt_init_patch();
+            patch.upgrade();
+            patch.clone()
+        };
+        let cc_values = params.snapshot_cc_values();
+        let extra_ccs = params.extra_cc_params().map(|(cc, p)| (cc, p.value()));
+        let state = (patch.clone(), cc_values, extra_ccs.map(|(_, v)| v));
+        if self.0.as_ref() == Some(&state) {
+            return None;
+        }
+        self.0 = Some(state);
+        Some(RestorePatchPayload {
+            patch,
+            cc_values,
+            extra_ccs,
+        })
+    }
 }
 
 impl Default for SunboxPlugin {
@@ -59,7 +93,7 @@ impl Default for SunboxPlugin {
             resampler: CubicHermiteResampler::new(44_100.0),
             last_cc_values,
             last_extra_cc,
-            restored_from_daw: false,
+            host_state: HostState::default(),
         }
     }
 }
@@ -159,30 +193,13 @@ impl Plugin for SunboxPlugin {
             }
         }
 
-        // Restore persisted DAW patch state once on project load / initialize.
-        if !self.restored_from_daw {
-            self.restored_from_daw = true;
-            let patch = {
-                let mut patch = self
-                    .params
-                    .persisted_patch
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                patch.adopt_init_patch();
-                patch.upgrade();
-                patch.clone()
-            };
-            let cc_values = self.params.snapshot_cc_values();
-            let extra_ccs = self.params.extra_cc_params().map(|(cc, p)| (cc, p.value()));
-            self.last_cc_values = cc_values;
-            self.last_extra_cc = extra_ccs.map(|(_, v)| v);
+        // Hosts may hand over a saved state only after the first `initialize`, which then runs again.
+        if let Some(state) = self.host_state.newly_loaded(&self.params) {
+            self.last_cc_values = state.cc_values;
+            self.last_extra_cc = state.extra_ccs.map(|(_, v)| v);
             self.worker
                 .shared
-                .send(Control::RestorePatch(Box::new(RestorePatchPayload {
-                    patch,
-                    cc_values,
-                    extra_ccs,
-                })));
+                .send(Control::RestorePatch(Box::new(state)));
         }
         true
     }
@@ -376,6 +393,18 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn a_state_loaded_after_the_first_initialize_reaches_the_synth() {
+        let params = SunboxParams::default();
+        let mut host_state = HostState::default();
+        assert!(host_state.newly_loaded(&params).is_some(), "a new instance");
+        assert!(host_state.newly_loaded(&params).is_none(), "unchanged");
+        params.persisted_patch.lock().unwrap().routing_slots[0] = [4, 0, 1, 1];
+        let loaded = host_state.newly_loaded(&params).expect("a saved state");
+        assert_eq!(loaded.patch.routing_slots[0], [4, 0, 1, 1]);
+        assert!(host_state.newly_loaded(&params).is_none(), "only once");
     }
 
     #[test]
