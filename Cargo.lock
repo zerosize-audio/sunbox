@@ -2470,7 +2470,7 @@ dependencies = [
 
 [[package]]
 name = "sunbox-plugin"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "clap-wrapper",
  "crossbeam-queue",
