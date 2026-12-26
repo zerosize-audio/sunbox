@@ -49,8 +49,10 @@ fn audio_hot_path_performs_zero_heap_allocations() {
     let mut cards = std::array::from_fn(|v| AnalogVoice::new(v, 44_100.0));
     let mut filters = FilterBank::new(&cards);
     cards[0].write_mmio(2, 0xC000); // both gates
+    cards[1].write_mmio(5, 0xFEFC); // VCO 1 and 2 through routing element 1: fast steps
+    cards[1].write_mmio(2, 0xC000);
     let feed = |_| Feed {
-        rco: [0.1, -0.1],
+        rco: [[0.1; 4], [-0.1; 4]],
         ..Feed::default()
     };
     let mut lfo = LfoCoProc::new();

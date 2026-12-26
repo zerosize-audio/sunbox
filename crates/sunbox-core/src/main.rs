@@ -16,7 +16,7 @@ use std::time::Instant;
 use sunbox_core::SunboxEngine;
 use sunbox_core::loader::{FirmwareImage, discover_local_firmware};
 use sunbox_core::vco::{Circuit, SILENT_PAIR, SpmpKernel, SpmpVco};
-use sunbox_core::voice::{AnalogVoice, Feed};
+use sunbox_core::voice::{AnalogVoice, FAST_STEPS, Feed};
 
 fn fnv1a_audio_hash(left: &[f32], right: &[f32]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -204,7 +204,8 @@ fn profile_subsystems(fw: &FirmwareImage, voices: usize) {
             let bus = &mut eng.bus;
             let (left, right) =
                 AnalogVoice::step_all(&mut bus.voices, &mut bus.filters, &mut 0xFF, |v| Feed {
-                    rco: [bus.dsp.dac_out[2 * v], bus.dsp.dac_out[2 * v + 1]].map(f64::from),
+                    rco: [bus.dsp.dac_out[2 * v], bus.dsp.dac_out[2 * v + 1]]
+                        .map(|y| [f64::from(y); FAST_STEPS]),
                     lfo: bus.lfo.voice_outputs(v).into(),
                 });
             sink += left + right;

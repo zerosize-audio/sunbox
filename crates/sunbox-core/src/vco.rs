@@ -235,21 +235,21 @@ pub struct SpmpVco {
     /// Seconds of drift so far, and the frequency factor it gives.
     drift_time: f64,
     drift_ratio: f64,
-    /// Host samples until the drift is looked up again.
+    /// Steps until the drift is looked up again.
     drift_wait: u32,
-    /// Cycles per 2x tick at the end of the last host sample; `None` before the first one.
+    /// Cycles per tick at the end of the last step; `None` before the first one.
     rate: Option<f64>,
-    /// Pulse width at the end of the last host sample; `None` before the first one.
+    /// Pulse width at the end of the last step; `None` before the first one.
     duty: Option<f64>,
-    /// Duration of one 2x tick in seconds.
+    /// Duration of one tick in seconds.
     tick_s: f64,
-    /// Mean of the saw over the last host sample (`[-1, 1]`): the undelayed routing source.
+    /// Mean of the saw over the last step (`[-1, 1]`): the undelayed routing source.
     pub raw_out: f64,
-    /// Mean of the pulse over the last host sample, kept up to date while `sense_pulse` is set.
+    /// Mean of the pulse over the last step, kept up to date while `sense_pulse` is set.
     pub raw_pulse: f64,
     /// Whether a routing element taps the pulse, whichever waveform the mixer receives.
     pub sense_pulse: bool,
-    /// The last host sample's two ticks, for a hard-sync follower.
+    /// The last step's ticks, for a hard-sync follower.
     pub sync_out: [SyncTick; 2],
     /// The last tick ended in a wrap. The library leaves out a pulse at the very end of a tick, so
     /// followers get it at the start of the next one.
@@ -286,24 +286,30 @@ impl SpmpVco {
         vco
     }
 
-    /// Sets the 2x tick duration for a new host sample rate.
+    /// Sets the tick duration for two ticks per host sample.
     pub fn set_host_sample_rate(&mut self, host_sample_rate_hz: f64) {
-        self.tick_s = 1.0 / (host_sample_rate_hz * 2.0).max(16_000.0);
+        self.set_tick_rate(2.0 * host_sample_rate_hz);
+    }
+
+    /// Sets the number of ticks per second.
+    pub(crate) fn set_tick_rate(&mut self, hz: f64) {
+        self.tick_s = 1.0 / hz.max(16_000.0);
         self.core.params.reset_ticks = self.circuit.reset_s / self.tick_s;
         self.rate = None;
     }
 
     /// The rate, in cycles per tick, that the ramp has to rise at for `hz`: faster than the
-    /// pitch, since tuning makes up for the time that the reset takes.
+    /// pitch, since tuning makes up for the time that the reset takes. Call it once per step of
+    /// `TICKS` ticks.
     #[inline]
-    fn ramp_rate(&mut self, hz: f64) -> f64 {
-        /// Host samples per look at the drift, whose fastest part takes a sixth of a second.
+    fn ramp_rate<const TICKS: usize>(&mut self, hz: f64) -> f64 {
+        /// Steps per look at the drift, whose fastest part takes a sixth of a second.
         const EVERY: u32 = 32;
         if self.circuit.drift_cents > 0.0 {
             if self.drift_wait == 0 {
                 self.drift_wait = EVERY;
                 self.drift_ratio = self.drift.ratio(self.drift_time);
-                self.drift_time += 2.0 * self.tick_s * f64::from(EVERY);
+                self.drift_time += TICKS as f64 * self.tick_s * f64::from(EVERY);
             }
             self.drift_wait -= 1;
         }
@@ -326,15 +332,15 @@ impl SpmpVco {
             .tick(&[line(way / (1.0 - self.circuit.jitter), 0.0)], &[]);
     }
 
-    /// Advances one host sample (two ticks) and adds this VCO's waveforms, scaled by `gain`,
-    /// to `mix`.
+    /// Advances one step of `TICKS` ticks, one or two, and adds this VCO's waveforms, scaled by
+    /// `gain`, to `mix`.
     ///
     /// Frequency and pulse width ramp linearly from their previous values, so audio-rate FM
-    /// and PWM have no steps at the host rate. With `leader` set, the phase resets at the
+    /// and PWM have no jumps between steps. With `leader` set, the phase resets at the
     /// leader's exact wrap times.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub fn step_host<C: Canvas>(
+    pub fn step_host<const TICKS: usize, C: Canvas>(
         &mut self,
         freq_hz: f64,
         pw_norm: f64,
@@ -342,14 +348,19 @@ impl SpmpVco {
         pulse_on: bool,
         leader: Option<&[SyncTick; 2]>,
         gain: f64,
-        mix: &mut [C; 2],
+        mix: &mut [C; TICKS],
     ) {
-        let rate_end = self.ramp_rate(freq_hz);
+        const { assert!(TICKS == 1 || TICKS == 2) };
+        let rate_end = self.ramp_rate::<TICKS>(freq_hz);
         let duty_end = pw_norm.clamp(0.0, 1.0).mul_add(0.84, 0.08);
         let rate_start = self.rate.replace(rate_end).unwrap_or(rate_end);
         let duty_start = self.duty.replace(duty_end).unwrap_or(duty_end);
-        let rates = [rate_start, 0.5 * (rate_start + rate_end), rate_end];
-        let duties = [duty_start, 0.5 * (duty_start + duty_end), duty_end];
+        let share = 1.0 / TICKS as f64;
+        let at = |tick: usize, [start, end]: [f64; 2]| {
+            let way = tick as f64 * share;
+            start * (1.0 - way) + end * way
+        };
+        let (rates, duties) = ([rate_start, rate_end], [duty_start, duty_end]);
 
         let gain = if saw_on && pulse_on {
             gain * DUAL_WAVE_GAIN
@@ -364,18 +375,19 @@ impl SpmpVco {
         for (i, canvas) in mix.iter_mut().enumerate() {
             saw_mean += self.tick(
                 i,
-                [rates[i], rates[i + 1]],
-                [duties[i], duties[i + 1]],
+                [at(i, rates), at(i + 1, rates)],
+                [at(i, duties), at(i + 1, duties)],
                 leader.map(|ticks| &ticks[i]),
                 saw_gain,
                 pulse_gain,
                 canvas,
             );
         }
-        self.raw_out = 0.5 * saw_mean;
+        self.raw_out = share * saw_mean;
+        self.raw_pulse *= share;
     }
 
-    /// Renders tick `index` of the host sample and returns the saw's mean over it.
+    /// Renders tick `index` of the step and returns the saw's mean over it.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn tick<C: Canvas>(
@@ -415,7 +427,7 @@ impl SpmpVco {
             let mut pulse = Tap::new(canvas, pulse_gain);
             draw_pulse(&mut pulse, path, duty);
             if self.sense_pulse {
-                self.raw_pulse += 0.5 * pulse.mean;
+                self.raw_pulse += pulse.mean;
             }
         }
         saw_mean

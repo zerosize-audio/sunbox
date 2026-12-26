@@ -3,7 +3,7 @@
 //! The circuit is solved by the `exco` crate: four saturating OTA-C poles, each a low-pass or a
 //! high-pass with its own cutoff, in a saturating resonance loop. It hears the oscillators' edges
 //! at their exact times, and the VCA's saturation acts on its continuous output. One projection
-//! turns the result into samples at the 2x rate, so nothing before it can alias, and cutoff,
+//! turns the result into one sample per tick, so nothing before it can alias, and cutoff,
 //! resonance and level may all move at audio rate.
 //!
 //! Each voice card has a [`Vcf`] with its parts and its controls. The [`FilterBank`] solves four of
@@ -69,6 +69,17 @@ const MAX_ANGLE: f64 = 1.0;
 /// by itself, so a voice has to sleep as soon as it is silent.
 #[derive(Debug, Clone)]
 pub struct FilterBank {
+    /// For the cards that take one step per host sample, and for those that take several. A
+    /// quartet runs its voices in lockstep, so the two kinds cannot share one.
+    ///
+    /// They are too large for the small stacks that some hosts give their threads.
+    pub(crate) slow: Box<Solvers>,
+    pub(crate) fast: Box<Solvers>,
+}
+
+/// Solvers for all cards that take their steps together.
+#[derive(Debug, Clone)]
+pub(crate) struct Solvers {
     quartets: [Quartet; NUM_VOICES / LANES],
 }
 
@@ -79,6 +90,16 @@ impl FilterBank {
     /// The solver for these voice cards, with empty capacitors.
     #[must_use]
     pub fn new(cards: &[AnalogVoice; NUM_VOICES]) -> Self {
+        let slow = Box::new(Solvers::new(cards));
+        Self {
+            fast: slow.clone(),
+            slow,
+        }
+    }
+}
+
+impl Solvers {
+    fn new(cards: &[AnalogVoice; NUM_VOICES]) -> Self {
         Self {
             quartets: std::array::from_fn(|q| {
                 let mut quartet = Quartet::new(
@@ -93,15 +114,15 @@ impl FilterBank {
         }
     }
 
-    /// Runs one host sample, two ticks, of the cards in `sounding` (bit `v` is card `v`) through
-    /// their filters and VCAs. Returns two band-limited samples for each at the 2x rate, 16 ticks
-    /// late. The other cards sleep, and their capacitors keep their charge.
-    pub fn process(
+    /// Runs one step of `TICKS` ticks of the cards in `sounding` (bit `v` is card `v`) through
+    /// their filters and VCAs. Returns a band-limited sample per tick for each, 16 ticks late.
+    /// The other cards sleep, and their capacitors keep their charge.
+    pub(crate) fn process<const TICKS: usize>(
         &mut self,
         cards: &mut [AnalogVoice; NUM_VOICES],
         sounding: u8,
-    ) -> [[f64; 2]; NUM_VOICES] {
-        let mut out = [[0.0; 2]; NUM_VOICES];
+    ) -> [[f64; TICKS]; NUM_VOICES] {
+        let mut out = [[0.0; TICKS]; NUM_VOICES];
         let quartets = self
             .quartets
             .iter_mut()
@@ -122,7 +143,7 @@ impl FilterBank {
                 quartet.set_poles(l, card.vcf.poles);
             }
             *out = quartet.process(
-                cards.each_ref().map(|c| &c.vcf.input),
+                cards.each_ref().map(|c| c.vcf.ticks()),
                 &cards.each_ref().map(|c| c.vcf.controls),
                 &cards.each_ref().map(|c| &c.vcf.vca),
             );
@@ -137,13 +158,13 @@ pub(crate) struct Vcf {
     circuit: Circuit,
     poles: [Pole; 4],
     vca: Vca,
-    /// The filter's input over the two ticks of a host sample.
+    /// The filter's input over the ticks of a step, of which there are one or two.
     pub input: [Excitation; 2],
-    /// The next sample starts at its own controls instead of gliding there.
+    /// The next step starts at its own controls instead of gliding there.
     fresh: bool,
     /// Per-voice component spread of the four cutoffs.
     tolerance: [f64; 4],
-    /// Filter ticks per second, twice the host's rate.
+    /// Filter ticks per second.
     tick_rate: f64,
     /// The CVs that `controls` was computed from.
     cv: Option<Cv>,
@@ -201,8 +222,8 @@ impl Vcf {
         }
     }
 
-    pub(crate) fn set_host_sample_rate(&mut self, hz: f64) {
-        self.tick_rate = 2.0 * hz;
+    pub(crate) fn set_tick_rate(&mut self, hz: f64) {
+        self.tick_rate = hz;
         self.cv = None;
         self.fresh = true;
     }
@@ -214,7 +235,19 @@ impl Vcf {
         self.vca.jump_to(0.0);
     }
 
-    /// Sets where the controls arrive at the end of this host sample.
+    /// The input of a step of `TICKS` ticks.
+    #[inline]
+    fn ticks<const TICKS: usize>(&self) -> &[Excitation; TICKS] {
+        self.input.first_chunk().expect("one or two ticks")
+    }
+
+    /// The same, to draw on.
+    #[inline]
+    pub(crate) fn ticks_mut<const TICKS: usize>(&mut self) -> &mut [Excitation; TICKS] {
+        self.input.first_chunk_mut().expect("one or two ticks")
+    }
+
+    /// Sets where the controls arrive at the end of this step.
     #[inline]
     #[allow(clippy::float_cmp)] // only a CV that is exactly the same needs no work
     pub(crate) fn set_cv(&mut self, cv: Cv) {
@@ -266,10 +299,10 @@ impl Vcf {
         self.cv = Some(cv);
     }
 
-    /// Completes the input with thermal noise, from two `±1` values, and sets where the VCA's gain
-    /// arrives at the end of this host sample.
+    /// Completes the input with thermal noise, from a `±1` value per tick, and sets where the VCA's gain
+    /// arrives at the end of this step.
     #[inline]
-    pub(crate) fn finish_input(&mut self, noise: [f64; 2], vca_gain: f64) {
+    pub(crate) fn finish_input<const TICKS: usize>(&mut self, noise: [f64; TICKS], vca_gain: f64) {
         for (tick, noise) in self.input.iter_mut().zip(noise) {
             let noise = THERMAL_NOISE * noise;
             tick.add_line(self.noise, noise);
@@ -318,11 +351,11 @@ mod tests {
 
         fn process(&mut self, vca_gain: f64) -> [f64; 2] {
             self.vcf().finish_input([0.0; 2], vca_gain);
-            self.bank.process(&mut self.cards, 1 << Self::CARD)[Self::CARD]
+            self.bank.slow.process(&mut self.cards, 1 << Self::CARD)[Self::CARD]
         }
 
         fn effort(&self) -> Effort {
-            self.bank.quartets[Self::CARD / LANES].effort(Self::CARD % LANES)
+            self.bank.slow.quartets[Self::CARD / LANES].effort(Self::CARD % LANES)
         }
     }
 

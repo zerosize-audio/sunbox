@@ -14,7 +14,7 @@ use crate::bus::SunboxBus;
 use crate::loader::FirmwareImage;
 use crate::pic17c44::{PIC_FCYC_HZ, Pic17c44};
 use crate::tms320c25::RCO_NATIVE_RATE_HZ;
-use crate::voice::{AnalogVoice, Feed, FilterBank, TanhAdaa};
+use crate::voice::{AnalogVoice, FAST_STEPS, Feed, FilterBank, TanhAdaa};
 
 /// Diagnostic report returned after booting unmodified synth OS firmware on emulated silicon.
 #[derive(Debug, Clone)]
@@ -800,12 +800,19 @@ impl SunboxEngine {
             }
 
             // 2. Advance TMS320C25 RCO DSP at exact 35,381.4 Hz native loop rate.
-            self.rco_phase_acc += self.rco_frames_per_sample;
-            while self.rco_phase_acc >= 1.0 {
-                self.rco_phase_acc -= 1.0;
-                self.bus.dsp.run_one_frame(&self.bus.wave_flash);
+            let mut rco = [[0.0; FAST_STEPS]; 16];
+            for quarter in 0..FAST_STEPS {
+                self.rco_phase_acc += self.rco_frames_per_sample / FAST_STEPS as f64;
+                while self.rco_phase_acc >= 1.0 {
+                    self.rco_phase_acc -= 1.0;
+                    self.bus.dsp.run_one_frame(&self.bus.wave_flash);
+                }
+                let way = self.rco_phase_acc as f32;
+                let dsp = &self.bus.dsp;
+                for ((rco, from), to) in rco.iter_mut().zip(dsp.dac_prev).zip(dsp.dac_out) {
+                    rco[quarter] = f64::from(from + way * (to - from));
+                }
             }
-            let rco_frac = self.rco_phase_acc as f32;
 
             // 3. Advance 16-channel LFO co-processor.
             self.bus.lfo.step_sample(dt);
@@ -815,16 +822,12 @@ impl SunboxEngine {
                 voices,
                 filters,
                 active_voice_mask,
-                dsp,
                 lfo,
                 ..
             } = &mut self.bus;
-            let rco = |c: usize| {
-                f64::from(dsp.dac_prev[c] + rco_frac * (dsp.dac_out[c] - dsp.dac_prev[c]))
-            };
             let (sum_l, sum_r) =
                 AnalogVoice::step_all(voices, filters, active_voice_mask, |v| Feed {
-                    rco: [rco(2 * v), rco(2 * v + 1)],
+                    rco: [rco[2 * v], rco[2 * v + 1]],
                     lfo: lfo.voice_outputs(v).into(),
                 });
 
