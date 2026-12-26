@@ -450,7 +450,7 @@ pub fn main() {
     shared.analyzer.set_sample_rate(44_100.0);
 
     for &note in &[48u8, 55, 62, 64] {
-        shared.send_midi_rt([0x90, note, 112], 3);
+        shared.send(Control::Midi([0x90, note, 112], 3));
     }
     shared.wake();
 

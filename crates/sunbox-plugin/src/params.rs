@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::banks;
 use crate::init_patch;
-use crate::patch_model::{MultiPatch, SingleDeepParams, pack_single_words};
+use crate::patch_model::{Arpeggiator, MultiPatch, SingleDeepParams, pack_single_words};
 use crate::scale;
 
 /// Complete DAW-persisted patch state (`#[persist = "patch"]`) so DAW project save/reload
@@ -470,6 +470,8 @@ pub struct SunboxParams {
     /// Persisted full patch buffer & discrete switches saved with the DAW project.
     #[persist = "patch"]
     pub persisted_patch: Mutex<PersistedPatch>,
+    #[persist = "arpeggiator"]
+    pub arpeggiator: Mutex<Arpeggiator>,
 
     // --- HOME Master Performance Encoders E1..E8 ---
     #[id = "cutoff"]
@@ -578,6 +580,7 @@ impl Default for SunboxParams {
         Self {
             editor_state: EguiState::from_size(w, h),
             persisted_patch: Mutex::new(PersistedPatch::default()),
+            arpeggiator: Mutex::new(Arpeggiator::default()),
 
             cutoff: cc_param("Filter Cutoff", PARAM_DEFAULTS[0]),
             resonance: cc_param("Filter Resonance", PARAM_DEFAULTS[1]),

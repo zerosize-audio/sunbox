@@ -6,6 +6,7 @@
 //! - `PORTB<3>` 1-wire serial dual-LFO co-processor
 //! - 8× Discrete Analog Voice Cards powered by CB-SPMP VCO 1 & VCO 2
 
+use std::mem::take;
 use std::ops::Range;
 use std::time::Instant;
 
@@ -145,6 +146,33 @@ const fn panel_registers(word: usize) -> [Option<(usize, usize)>; 2] {
     }
 }
 
+/// The arpeggiator of the OS (Global -> Arpgi), which belongs to no patch. It steps with the MIDI
+/// clock ([`SunboxEngine::midi_clock`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Arpeggiator {
+    pub on: bool,
+    /// Keeps playing after the keys are released.
+    pub latch: bool,
+    /// Plays all held notes at once.
+    pub chord: bool,
+    /// Octaves to run through, less one (`0..=3`).
+    pub octaves: u8,
+    /// Length of a step (`0..=6`): 1/32, 1/16, 1/16 dotted, 1/8, 1/8 dotted, 1/4 or 1/2.
+    pub length: u8,
+    /// Way through the octaves (`0..=2`): up, down, or up and down.
+    pub direction: u8,
+    /// Variation of the way through the octaves (`0..=63`).
+    pub scheme: u8,
+}
+
+/// Clocks up to and including the next one whose number divides by `period`, if clock `index` is
+/// the next to come.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn clocks_left(index: i64, period: u16) -> u16 {
+    let period = i64::from(period);
+    (period - (index - 1).rem_euclid(period)) as u16
+}
+
 /// Pure-silicon Sunbox synthesizer engine.
 #[derive(Clone)]
 pub struct SunboxEngine {
@@ -174,6 +202,9 @@ pub struct SunboxEngine {
     live_single: [u16; 64],
     /// What [`Self::edit_single`] still has to hand to the firmware.
     pending_edit: Option<SingleEdit>,
+    arpeggiator: Option<Arpeggiator>,
+    /// Whether the firmware still has to take over [`Self::arpeggiator`].
+    arpeggiator_due: bool,
 }
 
 impl SunboxEngine {
@@ -200,6 +231,8 @@ impl SunboxEngine {
             preset0: [0; 64],
             live_single: [0; 64],
             pending_edit: None,
+            arpeggiator: None,
+            arpeggiator_due: false,
         };
         eng.set_sample_rate(sr);
         eng
@@ -417,21 +450,98 @@ impl SunboxEngine {
         true
     }
 
-    /// Runs the PIC17C44 for `cycles` and makes the pending edit on the way, at the first point of
-    /// its main loop with no MIDI or patch load left to handle.
-    fn run_cycles_with_edit(&mut self, cycles: u64) {
+    /// Sets the arpeggiator the way its menu does. The setting survives loading another OS.
+    pub fn set_arpeggiator(&mut self, arpeggiator: Arpeggiator) {
+        if self.arpeggiator != Some(arpeggiator) {
+            self.arpeggiator = Some(arpeggiator);
+            self.arpeggiator_due = true;
+        }
+    }
+
+    fn apply_arpeggiator(&mut self, arp: Arpeggiator) {
+        /// Releases all notes.
+        const RELEASE: u16 = 0x113E;
+        /// Takes over the speed and step length, and releases all notes if the arpeggiator is off.
+        const TAKE_OVER: u16 = 0x476F;
+        const ON: u8 = 0x20;
+        const LATCH: u8 = 0x40;
+        const CHORD: u8 = 0x80;
+
+        let flag = |set: bool, bit: u8| if set { bit } else { 0 };
+        let mode = &mut self.cpu.gpr[0][0x64 - 0x20];
+        let before = *mode;
+        *mode = before & !(ON | LATCH | CHORD | 0x03)
+            | flag(arp.on, ON)
+            | flag(arp.latch, LATCH)
+            | flag(arp.chord, CHORD)
+            | arp.octaves.min(3);
+        let is_unlatched = before & LATCH != 0 && !arp.latch;
+        let is_switched = (before & ON != 0) != arp.on;
+
+        let globals = &mut self.cpu.gpr[1];
+        globals[0xC1 - 0x20] = 0; // speed: MIDI clock
+        globals[0xC4 - 0x20] = arp.length.min(6);
+        globals[0xC6 - 0x20] = arp.direction.min(2) << 6 | arp.scheme.min(63);
+
+        if arp.on || is_switched {
+            self.cpu.call(TAKE_OVER);
+        }
+        if is_unlatched && arp.on {
+            self.cpu.call(RELEASE);
+        }
+    }
+
+    /// Sends a MIDI Clock, the one with number `index` (24 to a quarter note, 0 at the start of
+    /// the song). `starts` marks the first one after the song started or jumped.
+    ///
+    /// A MIDI cable carries no song position, so on the hardware the LFOs and the arpeggiator
+    /// count from wherever the clock began. Here their counters follow the position, which puts
+    /// them on the beat after a jump or a change of the divider too.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn midi_clock(&mut self, index: i64, starts: bool) {
+        const CLOCK: u8 = 0xF8;
+        if !self.cpu.is_midi_pending(CLOCK) {
+            let globals = &mut self.cpu.gpr[0];
+            let lfo_period = match globals[0xF0 - 0x20] {
+                0 => 256,
+                clocks => u16::from(clocks),
+            };
+            globals[0xF1 - 0x20] = clocks_left(index, lfo_period) as u8;
+            if starts {
+                globals[0x24 - 0x20] &= 0x7F;
+            }
+            let arp = &mut self.cpu.gpr[1];
+            arp[0xC2 - 0x20] = clocks_left(index, 3) as u8;
+            if starts {
+                // Begin with the first note, as at a MIDI Start (`0x09EC`), on the next step.
+                arp[0xC0 - 0x20] = 1;
+                arp[0xC7 - 0x20] = 0;
+                let step = u16::from(arp[0xC5 - 0x20]) + 1; // in 1/32 notes
+                let next = (index + 2).div_euclid(3);
+                arp[0xC3 - 0x20] = clocks_left(next, step) as u8;
+            }
+        }
+        self.send_midi(&[CLOCK]);
+    }
+
+    /// Runs the PIC17C44 for `cycles` and hands the pending edit and arpeggiator settings over on
+    /// the way, at the first point of its main loop with no MIDI or patch load left to handle.
+    fn run_cycles_and_hand_over(&mut self, cycles: u64) {
         /// In the main loop, where RAM bank 0 has just been selected.
         const MAIN_LOOP: u16 = 0x4005;
 
         let end = self.cpu.cycles + cycles;
         while self.cpu.cycles < end {
             let load_due = self.cpu.gpr[0][0] & 0x04 != 0;
-            if self.cpu.pc == MAIN_LOOP
-                && !load_due
-                && self.cpu.pending_midi_rx() == 0
-                && let Some(edit) = self.pending_edit.take()
-            {
-                self.make_edit(&edit);
+            if self.cpu.pc == MAIN_LOOP && !load_due && self.cpu.pending_midi_rx() == 0 {
+                if let Some(edit) = self.pending_edit.take() {
+                    self.make_edit(&edit);
+                }
+                if take(&mut self.arpeggiator_due)
+                    && let Some(arpeggiator) = self.arpeggiator
+                {
+                    self.apply_arpeggiator(arpeggiator);
+                }
                 self.cpu.run_cycles(end - self.cpu.cycles, &mut self.bus);
                 return;
             }
@@ -568,6 +678,7 @@ impl SunboxEngine {
         }
 
         self.booted = true;
+        self.arpeggiator_due = self.arpeggiator.is_some();
         #[allow(clippy::cast_precision_loss)]
         let emulated_ms = (self.cpu.cycles as f64) * 1_000.0 / PIC_FCYC_HZ;
         Ok(BootReport {
@@ -681,10 +792,10 @@ impl SunboxEngine {
             let cyc_todo = self.pic_cyc_acc as u64;
             if cyc_todo > 0 {
                 self.pic_cyc_acc -= cyc_todo as f64;
-                if self.pending_edit.is_none() {
+                if self.pending_edit.is_none() && !self.arpeggiator_due {
                     self.cpu.run_cycles(cyc_todo, &mut self.bus);
                 } else {
-                    self.run_cycles_with_edit(cyc_todo);
+                    self.run_cycles_and_hand_over(cyc_todo);
                 }
             }
 

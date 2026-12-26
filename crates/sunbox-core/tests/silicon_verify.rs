@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use sunbox_core::loader::{FirmwareImage, discover_local_firmware};
 use sunbox_core::voice::cv;
-use sunbox_core::{SingleEdit, SunboxEngine};
+use sunbox_core::{Arpeggiator, SingleEdit, SunboxEngine};
 
 fn load_fw_or_skip() -> Option<FirmwareImage> {
     let Some(path) = discover_local_firmware() else {
@@ -1357,4 +1357,187 @@ fn lfo_delay_knob_holds_the_lfo_back_at_the_start_of_a_note() {
         peak_after_note(127) < 1e-3,
         "the longest delay must hold the LFO back"
     );
+}
+
+/// Runs `eng` with the MIDI clock at `bpm` from clock `first` on, and calls `look` with the number
+/// of clocks since the start of the song every 16 samples.
+fn play_with_clock(
+    eng: &mut SunboxEngine,
+    bpm: f64,
+    first: i64,
+    clocks: i64,
+    mut look: impl FnMut(&SunboxEngine, f64),
+) {
+    let clocks_per_step = bpm * 24.0 / 60.0 * 16.0 / 44_100.0;
+    let mut position = first as f64;
+    let mut next = first;
+    while position < (first + clocks) as f64 {
+        if position >= next as f64 {
+            eng.midi_clock(next, next == first);
+            next += 1;
+        }
+        render(eng, 16);
+        position += clocks_per_step;
+        look(eng, position);
+    }
+}
+
+/// Distance of `position` from the nearest multiple of `period`.
+fn off_grid(position: f64, period: f64) -> f64 {
+    (position - (position / period).round() * period).abs()
+}
+
+#[test]
+fn clocked_lfos_restart_on_the_beat() {
+    let Some(fw) = load_fw_or_skip() else { return };
+    // 0 stands for 256 clocks. The song also starts and jumps to places off the grid.
+    for (bpm, divider, first) in [
+        (60.0, 24u8, 0),
+        (133.0, 12, 0),
+        (174.0, 6, 5),
+        (120.0, 48, 1_003),
+        (300.0, 0, 200),
+        (120.0, 24, -30),
+    ] {
+        let period = if divider == 0 {
+            256
+        } else {
+            i64::from(divider)
+        };
+        let mut eng = boot_settled(&fw);
+        eng.control_change(0, 88, 18); // LFO 1: falling saw
+        run_midi(&mut eng, 12);
+        let mut words = eng.edit_buffer_words();
+        words[0x03] = u16::from(divider) << 8;
+        words[0x29] |= 0x0050; // clocked, slow range
+        // About half a cycle until the clock restarts it.
+        let seconds = period as f64 * 60.0 / 24.0 / bpm;
+        words[0x2B] = (0.5 / seconds / 0.0285).min(128.0) as u16;
+        eng.send_sysex_single_patch_live(0, &words);
+        render(&mut eng, 11_025);
+
+        let mut restarts: Vec<f64> = Vec::new();
+        let mut last = eng.bus.lfo.voice_outputs(0).0;
+        play_with_clock(&mut eng, bpm, first, period * 5 / 2, |eng, position| {
+            let out = eng.bus.lfo.voice_outputs(0).0;
+            // The output takes a few steps to follow a restart.
+            let is_new = restarts.last().is_none_or(|&at| position - at > 1.0);
+            if (out - last).abs() > 0.01 && is_new {
+                restarts.push(position);
+            }
+            last = out;
+        });
+        // Until the first beat the LFO runs on from before.
+        let first_beat = (first + period - 1).div_euclid(period) * period;
+        restarts.retain(|&at| at >= first_beat as f64);
+        assert!(
+            (2..=3).contains(&restarts.len())
+                && restarts.iter().all(|&at| off_grid(at, period as f64) < 0.3),
+            "{bpm} BPM, every {period} clocks from {first}: {restarts:?}"
+        );
+    }
+}
+
+/// Positions in the song at which a note starts while [`play_with_clock`] runs.
+fn note_starts(eng: &mut SunboxEngine, bpm: f64, first: i64, clocks: i64) -> Vec<f64> {
+    let gates = |eng: &SunboxEngine| {
+        let gate = |v: &sunbox_core::voice::AnalogVoice| v.latch[2] & 0x80 != 0;
+        eng.bus.voices.iter().map(gate).collect::<Vec<_>>()
+    };
+    let mut starts = Vec::new();
+    let mut before = gates(eng);
+    play_with_clock(eng, bpm, first, clocks, |eng, position| {
+        let now = gates(eng);
+        starts.extend(
+            before
+                .iter()
+                .zip(&now)
+                .filter(|(was, is)| !**was && **is)
+                .map(|_| position),
+        );
+        before = now;
+    });
+    starts
+}
+
+#[test]
+fn the_arpeggiator_steps_with_the_clock() {
+    let Some(fw) = load_fw_or_skip() else { return };
+    // Clocks of the step lengths 1/32, 1/16, 1/16 dotted, 1/8, 1/8 dotted, 1/4 and 1/2.
+    for (length, step) in (0u8..).zip([3, 6, 9, 12, 18, 24, 48]) {
+        let mut eng = boot_settled(&fw);
+        eng.set_arpeggiator(Arpeggiator {
+            on: true,
+            length,
+            ..Arpeggiator::default()
+        });
+        render(&mut eng, 4_410);
+        eng.note_on(0, 48, 100);
+        eng.note_on(0, 55, 100);
+        let on_grid = |starts: &[f64]| starts.iter().all(|&at| off_grid(at, step as f64) < 0.4);
+
+        let starts = note_starts(&mut eng, 120.0, 0, step * 6);
+        assert!(
+            starts.len() == 6 && on_grid(&starts),
+            "every {step} clocks: {starts:?}"
+        );
+        // The song jumps to a place off the grid.
+        let starts = note_starts(&mut eng, 120.0, 1_000 * step - 2, step * 6);
+        assert!(
+            starts.len() == 6 && on_grid(&starts),
+            "every {step} clocks: {starts:?}"
+        );
+        // Another key is pressed at the start of the song.
+        eng.note_on(0, 60, 100);
+        let starts = note_starts(&mut eng, 120.0, 0, step * 6);
+        assert!(
+            starts.len() == 6 && on_grid(&starts),
+            "every {step} clocks: {starts:?}"
+        );
+    }
+}
+
+#[test]
+fn arpeggiator_settings_work_like_its_menu() {
+    let Some(fw) = load_fw_or_skip() else { return };
+    let mut eng = boot_settled(&fw);
+    let sounding = |eng: &SunboxEngine| {
+        let gated = |v: &&sunbox_core::voice::AnalogVoice| v.latch[2] & 0x80 != 0;
+        eng.bus.voices.iter().filter(gated).count()
+    };
+    let latched = Arpeggiator {
+        on: true,
+        latch: true,
+        chord: true,
+        length: 6,
+        ..Arpeggiator::default()
+    };
+    eng.set_arpeggiator(latched);
+    render(&mut eng, 4_410);
+    for note in [48, 55, 60] {
+        eng.note_on(0, note, 100);
+    }
+    play_with_clock(&mut eng, 120.0, 0, 12, |_, _| ());
+    assert_eq!(sounding(&eng), 3, "a chord");
+    for note in [48, 55, 60] {
+        eng.note_off(0, note, 0);
+    }
+    play_with_clock(&mut eng, 120.0, 0, 60, |_, _| ());
+    assert_eq!(sounding(&eng), 3, "held by the latch");
+    eng.set_arpeggiator(Arpeggiator {
+        latch: false,
+        ..latched
+    });
+    render(&mut eng, 4_410);
+    assert_eq!(sounding(&eng), 0, "released with the latch");
+
+    eng.note_on(0, 48, 100);
+    play_with_clock(&mut eng, 120.0, 0, 12, |_, _| ());
+    eng.set_arpeggiator(Arpeggiator::default());
+    render(&mut eng, 4_410);
+    assert_eq!(sounding(&eng), 0, "switched off");
+    eng.note_off(0, 48, 0);
+    eng.note_on(0, 60, 100);
+    render(&mut eng, 4_410);
+    assert_eq!(sounding(&eng), 1, "plays as usual again");
 }

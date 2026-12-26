@@ -82,6 +82,8 @@ The filter's four poles each switch between low-pass and high-pass and have a cu
 
 ![The FILTER page](docs/media/filter.png)
 
+ENV/LFO also has the arpeggiator, which steps in time with your DAW's tempo. An LFO with **CLK** on starts a new cycle on every note length you choose, such as each quarter note; between those points it runs at its own speed, as on the hardware.
+
 Drag a knob to turn it, and hold Shift for fine steps. Double-click to type a value, or Alt-click to go back to the loaded preset's value.
 
 Behind the pages a dim 3D model of the synth turns to frame each one. The SETUP page can turn it off.

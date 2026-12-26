@@ -5,6 +5,7 @@
 pub mod analyzer;
 pub mod banks;
 pub mod bg3d;
+pub mod clock;
 pub mod editor;
 pub mod engine;
 pub mod init_patch;
@@ -24,6 +25,7 @@ use std::sync::{Arc, PoisonError};
 use nih_plug::prelude::*;
 use zerosize_ui::Skin;
 
+use crate::clock::HostClock;
 use crate::engine::{Control, EngineWorker, RestorePatchPayload, Shared};
 use crate::params::{NUM_CC_PARAMS, PARAM_CC, PersistedPatch, SunboxParams};
 use crate::resampler::CubicHermiteResampler;
@@ -42,6 +44,7 @@ pub struct SunboxPlugin {
     last_cc_values: [i32; NUM_CC_PARAMS],
     last_extra_cc: [i32; 5],
     host_state: HostState,
+    clock: HostClock,
 }
 
 /// The patch and knobs that the synth last took over from the plugin's saved state.
@@ -94,6 +97,7 @@ impl Default for SunboxPlugin {
             last_cc_values,
             last_extra_cc,
             host_state: HostState::default(),
+            clock: HostClock::default(),
         }
     }
 }
@@ -177,7 +181,8 @@ impl Plugin for SunboxPlugin {
         self.worker
             .shared
             .configure_host_buffer(buffer_config.max_buffer_size, sr);
-        context.set_latency_samples(self.resampler.latency_samples());
+        let lead = self.resampler.host_samples(self.worker.lead_frames());
+        context.set_latency_samples(self.resampler.latency_samples() + lead);
 
         // Pre-fill ring buffer briefly if already booted so block 0 has zero underruns.
         if self.worker.shared.status() == crate::engine::EngineStatus::Running {
@@ -201,12 +206,20 @@ impl Plugin for SunboxPlugin {
                 .shared
                 .send(Control::RestorePatch(Box::new(state)));
         }
+        let arpeggiator = *self
+            .params
+            .arpeggiator
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.worker
+            .shared
+            .send(Control::SetArpeggiator(arpeggiator));
         true
     }
 
     fn reset(&mut self) {
         self.resampler.reset();
-        self.worker.shared.send(Control::Panic);
+        self.worker.send_timed(Control::Panic);
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -217,6 +230,7 @@ impl Plugin for SunboxPlugin {
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         self.sync_host_automation();
+        self.clock.follow(context.transport());
 
         let is_offline = context.process_mode() == ProcessMode::Offline;
         let mut next_event = context.next_event();
@@ -228,9 +242,12 @@ impl Plugin for SunboxPlugin {
                     break;
                 }
                 if let Some((bytes, len)) = midi_message(&ev) {
-                    self.worker.shared.send_midi_rt(bytes, len);
+                    self.worker.send_timed(Control::Midi(bytes, len));
                 }
                 next_event = context.next_event();
+            }
+            if let Some(tick) = self.clock.tick() {
+                self.worker.send_timed(Control::Clock(tick));
             }
 
             let ((out_l, out_r), underran) = self.resampler.next_frame(|| {

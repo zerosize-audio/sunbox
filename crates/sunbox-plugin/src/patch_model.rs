@@ -44,8 +44,83 @@ pub fn loop_range_label(range: i32) -> String {
     format!("{:02}/{:02}", (range >> 4 & 15) + 1, (range & 15) + 1)
 }
 
-/// MIDI Clock LFO Divider labels (`0xF0`, `0..=7`).
-pub const CLK_DIV_LABELS: [&str; 8] = ["32TH", "16TH", "16T-3", "8TH", "8TH*", "4TH", "1/2", "1/1"];
+/// Note lengths to choose from for the clocked LFOs, in MIDI clocks. The OS counts 0 as 256.
+pub const LFO_CLOCKS: [u8; 16] = [3, 4, 6, 8, 9, 12, 16, 18, 24, 32, 36, 48, 72, 96, 192, 0];
+
+/// Names `clocks` MIDI clocks (24 to a quarter note; `T` for triplet, `D` for dotted).
+#[must_use]
+pub fn clocks_label(clocks: u8) -> String {
+    let name = match clocks {
+        3 => "1/32",
+        4 => "1/16 T",
+        6 => "1/16",
+        8 => "1/8 T",
+        9 => "1/16 D",
+        12 => "1/8",
+        16 => "1/4 T",
+        18 => "1/8 D",
+        24 => "1/4",
+        32 => "1/2 T",
+        36 => "1/4 D",
+        48 => "1/2",
+        72 => "1/2 D",
+        96 => "1/1",
+        192 => "2/1",
+        0 => "256 CLK",
+        _ => return format!("{clocks} CLK"),
+    };
+    name.to_owned()
+}
+
+/// Step lengths of the arpeggiator.
+pub const ARP_LENGTH_LABELS: [&str; 7] = ["1/32", "1/16", "1/16 D", "1/8", "1/8 D", "1/4", "1/2"];
+/// Ways of the arpeggiator through the octaves.
+pub const ARP_DIRECTION_LABELS: [&str; 3] = ["UP", "DOWN", "UP/DN"];
+
+/// The arpeggiator, saved with the project. It belongs to no preset, as on the hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Arpeggiator {
+    pub on: bool,
+    pub latch: bool,
+    pub chord: bool,
+    /// Octaves to run through (`1..=4`).
+    pub octaves: u8,
+    /// Index in [`ARP_LENGTH_LABELS`].
+    pub length: u8,
+    /// Index in [`ARP_DIRECTION_LABELS`].
+    pub direction: u8,
+    /// Variation of the way through the octaves (`0..=63`).
+    pub scheme: u8,
+}
+
+impl Default for Arpeggiator {
+    fn default() -> Self {
+        Self {
+            on: false,
+            latch: false,
+            chord: false,
+            octaves: 1,
+            length: 1,
+            direction: 0,
+            scheme: 0,
+        }
+    }
+}
+
+impl From<Arpeggiator> for sunbox_core::Arpeggiator {
+    fn from(arp: Arpeggiator) -> Self {
+        Self {
+            on: arp.on,
+            latch: arp.latch,
+            chord: arp.chord,
+            octaves: arp.octaves.clamp(1, 4) - 1,
+            length: arp.length,
+            direction: arp.direction,
+            scheme: arp.scheme,
+        }
+    }
+}
 
 /// Voice Output Bus labels (`0xB6`: `0xFF` = MIX, `0..=7` = OUT 1..8; UI index `0..=8`).
 pub const OUTPUT_LABELS: [&str; 9] = [
@@ -136,8 +211,8 @@ pub struct SingleDeepParams {
     pub rco2_octave: u8,      // 0=-1, 1=0, 2=+1
     pub key_mode: u8,         // 0..=3
     pub glide_mode: u8,       // 0..=3
-    pub clk_div: u8,          // 0..=7
-    pub arp_div: u8,          // 0..=234
+    pub clk_div: u8,          // MIDI clocks, 0 = 256
+    pub arp_div: u8,          // LFO speed in BPM, 0..=234 (not in the editor)
     pub rco_loop_start: u8,   // 0..=251
     pub rco_sample_start: u8, // 0..=251
     pub rco_fm: u8,           // 0..=250
@@ -211,7 +286,7 @@ impl SingleDeepParams {
             rco2_octave: ((w02_lo >> 6) & 3).min(2),
             key_mode: (w02_lo >> 2) & 3,
             glide_mode: w02_lo & 3,
-            clk_div: ((w[0x03] >> 8) as u8).min(7),
+            clk_div: (w[0x03] >> 8) as u8,
             arp_div: ((w[0x03] & 0xFF) as u8).min(234),
             rco_loop_start: ((w[0x08] >> 8) as u8).min(251),
             rco_sample_start: ((w[0x09] >> 8) as u8).min(251),
@@ -280,7 +355,7 @@ pub fn pack_single_words(
         | ((deep.key_mode & 3) << 2)
         | (deep.glide_mode & 3);
     w[0x02] = (u16::from(rco_bank & 7) << 8) | u16::from(byte_6e);
-    w[0x03] = (u16::from(deep.clk_div.min(7)) << 8) | u16::from(deep.arp_div.min(234));
+    w[0x03] = (u16::from(deep.clk_div) << 8) | u16::from(deep.arp_div.min(234));
 
     // Words 0x04..0x07: hi = Ctrl 1..4 Dest/Curve, lo = VC1PW, VC2PW, VC1LV, VC2LV
     let ctrl_dc = |i: usize| -> u8 {
@@ -687,7 +762,7 @@ mod tests {
             rco2_octave: 0,
             key_mode: 3,
             glide_mode: 2,
-            clk_div: 5,
+            clk_div: 48,
             arp_div: 144,
             rco_loop_start: 12,
             rco_sample_start: 8,

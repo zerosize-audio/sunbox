@@ -1,6 +1,6 @@
 //! `ENV/LFO` tab: Analog RC Envelopes 1 & 2 (`Envelope` graphs + ADSR + VCA Amt),
 //! `PORTB<3>` Dual LFOs 1 & 2 (Wave, Key Sync, Fast Range, Clock Sync, Speed, Delay),
-//! MIDI Clock LFO Divider, Aux/Arp Divider, Pan LFO Rate, and Pan/Stereo.
+//! the note length of clocked LFOs, Pan LFO Rate, Pan/Stereo, and the arpeggiator.
 
 use std::sync::PoisonError;
 
@@ -12,7 +12,10 @@ use crate::editor::widgets::{at, deep_knob, named_stepper};
 use crate::editor::{EditorUi, LFO_WAVE_LABELS};
 use crate::engine::Control;
 use crate::params::PARAM_CC;
-use crate::patch_model::{CLK_DIV_LABELS, SingleDeepParams};
+use crate::patch_model::{
+    ARP_DIRECTION_LABELS, ARP_LENGTH_LABELS, Arpeggiator, LFO_CLOCKS, SingleDeepParams,
+    clocks_label,
+};
 
 impl EditorUi {
     pub(super) fn draw_env_lfo(&mut self, ui: &mut Ui, plate: Rect, setter: &ParamSetter) {
@@ -298,46 +301,34 @@ impl EditorUi {
             );
         }
 
-        // --- Column 3: CLOCK, ARP DIV & PAN/STEREO ---
+        // --- Column 3: CLOCK & PAN/STEREO ---
         at(
             ui,
             Rect::from_min_size(pos2(x_clk, 480.0), vec2(clk_w, 120.0)),
             |ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;
                 ui.add(Label::section("CLOCK & STEREO"));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    let mut cd = i32::from(patch.deep.clk_div.min(7));
-                    if named_stepper(
-                        ui,
-                        "CLK DIV",
-                        &mut cd,
-                        0,
-                        7,
-                        i32::from(ref_deep.clk_div.min(7)),
-                        140.0,
-                        &|v| CLK_DIV_LABELS[v.clamp(0, 7) as usize].to_owned(),
-                        "env-clk-div",
-                    ) {
-                        patch.deep.clk_div = cd.clamp(0, 7) as u8;
-                        deep_changed = true;
-                    }
-                    let mut ad = i32::from(patch.deep.arp_div.min(234));
-                    if named_stepper(
-                        ui,
-                        "ARP DIV",
-                        &mut ad,
-                        0,
-                        234,
-                        i32::from(ref_deep.arp_div.min(234)),
-                        140.0,
-                        &|v| format!("{v:03}"),
-                        "env-arp-div",
-                    ) {
-                        patch.deep.arp_div = ad.clamp(0, 234) as u8;
-                        deep_changed = true;
-                    }
-                });
+                let clocks = patch.deep.clk_div;
+                let mut index = lfo_clocks_index(clocks);
+                let shown = index;
+                if named_stepper(
+                    ui,
+                    "CLK: RESTART EVERY",
+                    &mut index,
+                    0,
+                    LFO_CLOCKS.len() as i32 - 1,
+                    lfo_clocks_index(ref_deep.clk_div),
+                    140.0,
+                    &|i| {
+                        // A patch can hold a length that is not in the list.
+                        let listed = LFO_CLOCKS[(i as usize).min(LFO_CLOCKS.len() - 1)];
+                        clocks_label(if i == shown { clocks } else { listed })
+                    },
+                    "env-clk-div",
+                ) {
+                    patch.deep.clk_div = LFO_CLOCKS[index as usize];
+                    deep_changed = true;
+                }
             },
         );
 
@@ -385,10 +376,96 @@ impl EditorUi {
             },
         );
 
+        self.draw_arpeggiator(ui, Rect::from_min_max(pos2(x0, 794.0), pos2(x1, 858.0)));
+
         if deep_changed {
             self.commit_persisted_patch(patch);
         } else if patch_changed {
             self.persist_patch_only(patch);
         }
     }
+    fn draw_arpeggiator(&self, ui: &mut Ui, area: Rect) {
+        let mut arp = *self
+            .params
+            .arpeggiator
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let before = arp;
+        let stored = Arpeggiator::default();
+
+        at(ui, area, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.add(Label::caption("ARPEGGIATOR"));
+                    ui.horizontal(|ui| {
+                        ui.add(Capsule::new(&mut arp.on, "ON"));
+                        ui.add(Capsule::new(&mut arp.latch, "LATCH"));
+                        ui.add(Capsule::new(&mut arp.chord, "CHORD"));
+                    });
+                });
+                let mut stepper =
+                    |caption,
+                     value: &mut u8,
+                     range: (i32, i32),
+                     stored: u8,
+                     format: &dyn Fn(i32) -> String| {
+                        let mut shown = i32::from(*value);
+                        let (lo, hi) = range;
+                        if named_stepper(
+                            ui,
+                            caption,
+                            &mut shown,
+                            lo,
+                            hi,
+                            i32::from(stored),
+                            120.0,
+                            format,
+                            caption,
+                        ) {
+                            *value = shown.clamp(lo, hi) as u8;
+                        }
+                    };
+                let name = |labels: &'static [&str]| {
+                    move |i: i32| labels[(i as usize).min(labels.len() - 1)].to_owned()
+                };
+                stepper(
+                    "STEP",
+                    &mut arp.length,
+                    (0, 6),
+                    stored.length,
+                    &name(&ARP_LENGTH_LABELS),
+                );
+                stepper("OCTAVES", &mut arp.octaves, (1, 4), stored.octaves, &|i| {
+                    i.to_string()
+                });
+                stepper(
+                    "DIRECTION",
+                    &mut arp.direction,
+                    (0, 2),
+                    stored.direction,
+                    &name(&ARP_DIRECTION_LABELS),
+                );
+                stepper("SCHEME", &mut arp.scheme, (0, 63), stored.scheme, &|i| {
+                    i.to_string()
+                });
+            });
+        });
+
+        if arp != before {
+            *self
+                .params
+                .arpeggiator
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = arp;
+            self.shared.send(Control::SetArpeggiator(arp));
+        }
+    }
+}
+
+/// The place in [`LFO_CLOCKS`] of `clocks`, or of the next longer one.
+fn lfo_clocks_index(clocks: u8) -> i32 {
+    let length = |clocks: u8| if clocks == 0 { 256 } else { u16::from(clocks) };
+    LFO_CLOCKS.partition_point(|&listed| length(listed) < length(clocks)) as i32
 }

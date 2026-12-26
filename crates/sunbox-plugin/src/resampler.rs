@@ -62,6 +62,17 @@ impl CubicHermiteResampler {
         }
     }
 
+    /// Duration of `native` frames in host samples.
+    #[must_use]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    pub fn host_samples(&self, native: usize) -> u32 {
+        (native as f64 / self.step).round() as u32
+    }
+
     /// Produces one stereo output frame at `host_rate`, pulling native `44,100 Hz` frames
     /// from `pull_native` as needed. Returns `((l, r), underran)`.
     #[inline]

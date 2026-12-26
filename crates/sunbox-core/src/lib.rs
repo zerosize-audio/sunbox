@@ -37,7 +37,7 @@ mod vcf;
 pub mod vco;
 pub mod voice;
 
-pub use engine::{BootReport, SingleEdit, SunboxEngine};
+pub use engine::{Arpeggiator, BootReport, SingleEdit, SunboxEngine};
 pub use loader::{FirmwareImage, LoadError, discover_local_firmware, sysex_messages};
 
 /// Synth display name.

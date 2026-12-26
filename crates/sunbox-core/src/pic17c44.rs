@@ -255,6 +255,11 @@ impl Pic17c44 {
         self.midi_rx_queue.len()
     }
 
+    /// Whether `byte` is among the MIDI bytes that wait to be received.
+    pub(crate) fn is_midi_pending(&self, byte: u8) -> bool {
+        self.midi_rx_queue.contains(&byte)
+    }
+
     #[inline]
     fn push_stack(&mut self, addr: u16) {
         self.stack[self.sp & 15] = addr;

@@ -13,9 +13,11 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use sunbox_core::{FirmwareImage, SingleEdit, SunboxEngine};
 
 use crate::banks::{Id, Place};
+use crate::clock::Tick;
 use crate::init_patch;
 use crate::os_files::{self, PresetBank};
 use crate::params::{EXTRA_PARAM_CC, NUM_CC_PARAMS, PARAM_CC, PARAM_DEFAULTS, PersistedPatch};
+use crate::patch_model::Arpeggiator;
 use crate::resampler::NATIVE_SAMPLE_RATE;
 use crate::settings::Settings;
 
@@ -176,6 +178,10 @@ impl Default for WavePreviewSnapshot {
 pub enum Control {
     /// Short MIDI channel message `(bytes, len)` forwarded into the PIC17C44 USART RX FIFO.
     Midi([u8; 3], u8),
+    /// MIDI clock of the song.
+    Clock(Tick),
+    /// Set the arpeggiator.
+    SetArpeggiator(Arpeggiator),
     /// Raw SysEx message forwarded into the PIC17C44 USART RX FIFO.
     SysEx(Vec<u8>),
     /// Live MIDI CC edit (`cc`, `val`).
@@ -234,6 +240,8 @@ pub enum Control {
 /// Shared telemetry & control bridge between `SunboxPlugin`, `Editor`, and `EngineWorker`.
 pub struct Shared {
     pub controls: ArrayQueue<Control>,
+    /// Commands for a later frame of the rendered audio, in order ([`EngineWorker::send_timed`]).
+    timed: ArrayQueue<(u64, Control)>,
     worker_thread: Mutex<Option<Thread>>,
     pub target_fill_frames: AtomicUsize,
 
@@ -273,6 +281,7 @@ impl Shared {
     pub fn new(settings: Settings, place: Place) -> Self {
         Self {
             controls: ArrayQueue::new(CONTROL_QUEUE_CAP),
+            timed: ArrayQueue::new(CONTROL_QUEUE_CAP),
             worker_thread: Mutex::new(None),
             target_fill_frames: AtomicUsize::new(TARGET_FILL_FRAMES),
             status: AtomicU8::new(EngineStatus::NoFirmware as u8),
@@ -311,12 +320,6 @@ impl Shared {
     pub fn send(&self, msg: Control) {
         let _ = self.controls.push(msg);
         self.wake();
-    }
-
-    /// Enqueues a short MIDI message without locking or allocating (safe from audio `process()`).
-    #[inline]
-    pub fn send_midi_rt(&self, bytes: [u8; 3], len: u8) {
-        let _ = self.controls.push(Control::Midi(bytes, len));
     }
 
     /// Enqueues a CC edit without locking or allocating (safe from audio `process()`).
@@ -364,6 +367,8 @@ impl Shared {
 pub struct EngineWorker {
     pub shared: Arc<Shared>,
     pub consumer: Consumer<[f32; 2]>,
+    /// Frames taken from `consumer` so far.
+    played: u64,
     worker_thread: Thread,
     shutdown: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -396,6 +401,7 @@ impl EngineWorker {
         Self {
             shared,
             consumer,
+            played: 0,
             worker_thread,
             shutdown,
             join: Some(join),
@@ -419,7 +425,22 @@ impl EngineWorker {
     #[inline]
     pub fn pop_stereo(&mut self) -> Option<(f32, f32)> {
         let [l, r] = self.consumer.pop().ok()?;
+        self.played += 1;
         Some((l, r))
+    }
+
+    /// Frames from [`Self::send_timed`] until the command can be heard. The worker never renders
+    /// further ahead than this.
+    #[must_use]
+    pub fn lead_frames(&self) -> usize {
+        self.shared.target_fill_frames.load(Ordering::Relaxed) + WORKER_CHUNK_FRAMES
+    }
+
+    /// Enqueues a command that takes effect [`Self::lead_frames`] after the frame popped last, no
+    /// matter when the worker thread gets to it. Neither locks nor allocates (audio thread).
+    pub fn send_timed(&self, command: Control) {
+        let frame = self.played + self.lead_frames() as u64;
+        let _ = self.shared.timed.push((frame, command));
     }
 }
 
@@ -474,9 +495,17 @@ fn worker_loop(
     let mut rt_acc_wall = 0.0f64;
     let mut rt_acc_audio = 0.0f64;
 
+    let mut rendered = 0u64;
+    let mut upcoming = None;
+
     while !shutdown.load(Ordering::Acquire) {
-        // 1. Drain all queued control messages.
-        while let Some(cmd) = shared.controls.pop() {
+        // 1. Drain all queued control messages, and those that are due by the middle of the chunk.
+        let due = rendered + WORKER_CHUNK_FRAMES as u64 / 2;
+        while let Some(cmd) = shared
+            .controls
+            .pop()
+            .or_else(|| next_timed(shared, &mut upcoming, due))
+        {
             match cmd {
                 Control::Shutdown => return,
                 Control::Midi(bytes, len) => {
@@ -505,6 +534,8 @@ fn worker_loop(
                         }
                     }
                 }
+                Control::Clock(tick) => engine.midi_clock(tick.index, tick.starts),
+                Control::SetArpeggiator(arpeggiator) => engine.set_arpeggiator(arpeggiator.into()),
                 Control::SysEx(msg) => {
                     if !msg.is_empty() {
                         engine.send_midi(&msg);
@@ -770,6 +801,7 @@ fn worker_loop(
                 unsafe {
                     chunk.commit_all();
                 }
+                rendered += WORKER_CHUNK_FRAMES as u64;
             }
 
             if engine.is_booted() {
@@ -816,6 +848,15 @@ fn worker_loop(
             thread::park_timeout(Duration::from_millis(2));
         }
     }
+}
+
+/// Takes the next timed command, if it is for frame `due` or before.
+fn next_timed(shared: &Shared, upcoming: &mut Option<(u64, Control)>, due: u64) -> Option<Control> {
+    if upcoming.is_none() {
+        *upcoming = shared.timed.pop();
+    }
+    let (_, command) = upcoming.take_if(|(frame, _)| *frame <= due)?;
+    Some(command)
 }
 
 /// CC values of the most recently loaded patch, indexed by CC number.
@@ -1438,7 +1479,7 @@ mod tests {
 
             // Trigger 4-voice chord and stream 0.4s at realtime cadence (block_size / 48 kHz).
             for &n in &[48u8, 55, 60, 64] {
-                worker.shared.send_midi_rt([0x90, n, 108], 3);
+                worker.send_timed(Control::Midi([0x90, n, 108], 3));
             }
             worker.wake_rt();
 
@@ -1462,7 +1503,7 @@ mod tests {
                 }
             }
             for &n in &[48u8, 55, 60, 64] {
-                worker.shared.send_midi_rt([0x80, n, 0], 3);
+                worker.send_timed(Control::Midi([0x80, n, 0], 3));
             }
             worker.wake_rt();
 
@@ -1475,6 +1516,52 @@ mod tests {
                 "expected audible chord at {block_size}-sample blocks"
             );
         }
+    }
+
+    #[test]
+    fn notes_sound_at_their_place_in_the_buffer() {
+        let Some(mut worker) = boot_worker(Settings::default(), no_library()) else {
+            return;
+        };
+        run_and_measure_peak(&mut worker);
+        // Frames from a note to its sound, if the host takes the audio in buffers of `buffer`.
+        let mut delay = |buffer: usize, place: usize| {
+            let mut since = None;
+            for frame in 0..60_000 {
+                if frame % buffer == 0 {
+                    worker.wake_rt();
+                    thread::sleep(Duration::from_millis(if frame % 3 == 0 { 4 } else { 1 }));
+                }
+                if frame == 4 * buffer + place {
+                    worker.send_timed(Control::Midi([0x90, 60, 127], 3));
+                    since = Some(frame);
+                }
+                let (l, _) = loop {
+                    if let Some(pair) = worker.pop_stereo() {
+                        break pair;
+                    }
+                    worker.wake_rt();
+                    thread::yield_now();
+                };
+                if let Some(sent) = since
+                    && l.abs() > 0.01
+                {
+                    worker.send_timed(Control::Midi([0x80, 60, 0], 3));
+                    run_and_measure_peak(&mut worker);
+                    return frame - sent;
+                }
+            }
+            panic!("no sound");
+        };
+        let delays = [(64, 0), (512, 0), (512, 300), (1_024, 1_000), (1_500, 777)]
+            .map(|(buffer, place)| delay(buffer, place));
+        let (min, max) = (delays.iter().min().unwrap(), delays.iter().max().unwrap());
+        let lead = worker.lead_frames();
+        assert!(max - min < 150, "{delays:?}");
+        assert!(
+            (lead - 32..lead + 400).contains(min),
+            "{delays:?}, lead {lead}"
+        );
     }
 
     fn boot_worker(settings: Settings, place: Place) -> Option<EngineWorker> {
