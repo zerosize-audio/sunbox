@@ -12,6 +12,7 @@ crate-type = ["cdylib", "lib"]
 [dependencies]
 sunbox-core = { path = "../sunbox-core" }
 zerosize-ui = { workspace = true }
+polysat = { workspace = true }
 nih_plug = { workspace = true }
 nih_plug_egui = { workspace = true }
 rtrb = "0.3"

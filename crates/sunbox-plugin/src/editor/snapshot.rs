@@ -75,9 +75,9 @@ impl SnapshotGui {
         &self.ctx
     }
 
-    /// Switches the active tab (`0..10`) and snaps the 3D CAD camera to that tab's preset.
+    /// Switches the active tab (`0..11`) and snaps the 3D CAD camera to that tab's preset.
     pub fn set_page(&mut self, page: usize) {
-        self.ui.page = page.min(9);
+        self.ui.page = page.min(10);
         self.ui.bg3d.snap_to_view(BgView::from_page(self.ui.page));
     }
 

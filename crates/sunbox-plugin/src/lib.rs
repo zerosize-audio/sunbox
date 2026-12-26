@@ -13,6 +13,7 @@ pub mod os_files;
 pub mod params;
 pub mod patch_model;
 pub mod resampler;
+pub mod saturation;
 pub mod scale;
 pub mod settings;
 pub mod value_entry;
@@ -29,6 +30,7 @@ use crate::clock::HostClock;
 use crate::engine::{Control, EngineWorker, RestorePatchPayload, Shared};
 use crate::params::{NUM_CC_PARAMS, PARAM_CC, PersistedPatch, SunboxParams};
 use crate::resampler::CubicHermiteResampler;
+use crate::saturation::Saturation;
 
 /// Light-orange colorway for Sunbox:
 /// - Warm light-orange faceplate (`#F5C28A`), inspired by the light-orange accents on the hardware
@@ -41,6 +43,9 @@ pub struct SunboxPlugin {
     params: Arc<SunboxParams>,
     worker: EngineWorker,
     resampler: CubicHermiteResampler,
+    saturation: Saturation,
+    /// The delay of the synth itself, without the saturator, in host samples.
+    synth_latency: u32,
     last_cc_values: [i32; NUM_CC_PARAMS],
     last_extra_cc: [i32; 5],
     host_state: HostState,
@@ -94,6 +99,8 @@ impl Default for SunboxPlugin {
             params,
             worker,
             resampler: CubicHermiteResampler::new(44_100.0),
+            saturation: Saturation::new(44_100.0),
+            synth_latency: 0,
             last_cc_values,
             last_extra_cc,
             host_state: HostState::default(),
@@ -182,7 +189,10 @@ impl Plugin for SunboxPlugin {
             .shared
             .configure_host_buffer(buffer_config.max_buffer_size, sr);
         let lead = self.resampler.host_samples(self.worker.lead_frames());
-        context.set_latency_samples(self.resampler.latency_samples() + lead);
+        self.synth_latency = self.resampler.latency_samples() + lead;
+        self.saturation.set_sample_rate(sr);
+        self.saturation.reset(&self.params.saturation);
+        context.set_latency_samples(self.synth_latency + self.saturation.latency());
 
         // Pre-fill ring buffer briefly if already booted so block 0 has zero underruns.
         if self.worker.shared.status() == crate::engine::EngineStatus::Running {
@@ -219,6 +229,7 @@ impl Plugin for SunboxPlugin {
 
     fn reset(&mut self) {
         self.resampler.reset();
+        self.saturation.reset(&self.params.saturation);
         self.worker.send_timed(Control::Panic);
     }
 
@@ -231,6 +242,9 @@ impl Plugin for SunboxPlugin {
     ) -> ProcessStatus {
         self.sync_host_automation();
         self.clock.follow(context.transport());
+        self.saturation.follow(&self.params.saturation);
+        // The host hears of it only when it changes.
+        context.set_latency_samples(self.synth_latency + self.saturation.latency());
 
         let is_offline = context.process_mode() == ProcessMode::Offline;
         let mut next_event = context.next_event();
@@ -268,6 +282,7 @@ impl Plugin for SunboxPlugin {
             if underran {
                 had_underrun = true;
             }
+            let (out_l, out_r) = self.saturation.process(out_l, out_r);
             self.worker.shared.analyzer.push(out_l, out_r);
 
             let mut ch_iter = channel_samples.iter_mut();
@@ -279,6 +294,7 @@ impl Plugin for SunboxPlugin {
             }
         }
 
+        self.saturation.write_meters(&self.worker.shared.saturation);
         if had_underrun {
             self.worker.shared.underruns.fetch_add(1, Ordering::Relaxed);
         }

@@ -2050,6 +2050,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
 
 [[package]]
+name = "polysat"
+version = "0.1.0"
+source = "git+https://github.com/zerosize-audio/polysat.git?branch=main#7970a9789d67cf00573f1a92eb59e48c0c83e140"
+
+[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2478,6 +2483,7 @@ dependencies = [
  "nih_plug",
  "nih_plug_egui",
  "png",
+ "polysat",
  "rfd",
  "rtrb",
  "serde",

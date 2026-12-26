@@ -84,6 +84,20 @@ The filter's four poles each switch between low-pass and high-pass and have a cu
 
 ENV/LFO also has the arpeggiator, which steps in time with your DAW's tempo. An LFO with **CLK** on starts a new cycle on every note length you choose, such as each quarter note; between those points it runs at its own speed, as on the hardware.
 
+### Saturation
+
+The SAT page has a saturator behind the synth's output. The hardware has nothing like it, so it is off by default, and then the sound passes through untouched.
+
+![The SAT page](docs/media/sat.png)
+
+DRIVE sets how hard the sound hits the curve, ODD and EVEN which harmonics it adds, and KEEP LOWS leaves everything below a frequency clean. The loudness stays about the same however far you turn DRIVE: the plugin measures what the curve takes and gives it back.
+
+**MID/SIDE** gives the middle and the sides of the stereo image a set of knobs each. The side's OUTPUT then works as a width control. Many patches are mono, and the page says so when there is no side to work on.
+
+The settings are saved with the project and stay the same when you change the preset. While it's on, the saturator adds 3 to 4 ms of delay, which it reports to your DAW. Switching it on or off or changing KNEE changes that delay, and some DAWs interrupt the sound briefly when that happens.
+
+### Knobs and settings
+
 Drag a knob to turn it, and hold Shift for fine steps. Double-click to type a value, or Alt-click to go back to the loaded preset's value.
 
 **FAST MODULATION** on the SETUP page computes routings from the oscillators and noise four times per sample. That makes strong audio-rate modulation more accurate, but such patches take up to twice the CPU. It is off by default, and the setting is kept for all projects.
@@ -136,6 +150,6 @@ To release, set the version in `crates/sunbox-plugin/Cargo.toml` and push notes 
 
 ## License and credits
 
-The code is [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer, and the built-in waves are CC0. The libraries in `vendor/` keep their own licenses (ISC and MIT). The plugins link [vst3-sys](https://github.com/RustAudio/vst3-sys), which is GPL-3.0, and all formats come from the same binary, so the built plugins are under the GPL-3.0 as a whole. The VCOs use [cb-spmp](https://github.com/zerosize-audio/cb-spmp), the filter and VCA [exco](https://github.com/zerosize-audio/exco), and the editor [zerosize-ui](https://github.com/zerosize-audio/ui). Plugin framework: [nih-plug](https://github.com/robbert-vdh/nih-plug). Audio Unit: [clap-wrapper](https://github.com/free-audio/clap-wrapper), with Apple's AudioUnitSDK.
+The code is [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer, and the built-in waves are CC0. The libraries in `vendor/` keep their own licenses (ISC and MIT). The plugins link [vst3-sys](https://github.com/RustAudio/vst3-sys), which is GPL-3.0, and all formats come from the same binary, so the built plugins are under the GPL-3.0 as a whole. The VCOs use [cb-spmp](https://github.com/zerosize-audio/cb-spmp), the filter and VCA [exco](https://github.com/zerosize-audio/exco), the saturator [polysat](https://github.com/zerosize-audio/polysat), and the editor [zerosize-ui](https://github.com/zerosize-audio/ui). Plugin framework: [nih-plug](https://github.com/robbert-vdh/nih-plug). Audio Unit: [clap-wrapper](https://github.com/free-audio/clap-wrapper), with Apple's AudioUnitSDK.
 
 Sunbox is an independent project. It isn't made, endorsed or supported by JoMoX, so please don't ask them for help with it. JoMoX and SunSyn are names of JoMoX El. Musikinstrumente GmbH, used here only to say what the plugin emulates. The OS, presets and waves are JoMoX's copyright: get them from JoMoX's website and don't redistribute them, with this plugin or without it. VST is a trademark of Steinberg Media Technologies GmbH.

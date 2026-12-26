@@ -118,6 +118,7 @@ pub enum BgView {
     Filter,
     EnvLfo,
     Routing,
+    Sat,
     Patches,
     Rom,
     Analyzer,
@@ -125,21 +126,22 @@ pub enum BgView {
 }
 
 impl BgView {
-    /// All 10 Sunbox views in canonical tab-bar order.
-    pub const ALL: [Self; 10] = [
+    /// All 11 Sunbox views in canonical tab-bar order.
+    pub const ALL: [Self; 11] = [
         Self::Home,
         Self::Vco,
         Self::Rco,
         Self::Filter,
         Self::EnvLfo,
         Self::Routing,
+        Self::Sat,
         Self::Patches,
         Self::Rom,
         Self::Analyzer,
         Self::Setup,
     ];
 
-    /// Maps a tab index (`0..10`) to its corresponding [`BgView`].
+    /// Maps a tab index (`0..11`) to its corresponding [`BgView`].
     #[must_use]
     pub const fn from_page(page: usize) -> Self {
         match page {
@@ -148,10 +150,11 @@ impl BgView {
             3 => Self::Filter,
             4 => Self::EnvLfo,
             5 => Self::Routing,
-            6 => Self::Patches,
-            7 => Self::Rom,
-            8 => Self::Analyzer,
-            9 => Self::Setup,
+            6 => Self::Sat,
+            7 => Self::Patches,
+            8 => Self::Rom,
+            9 => Self::Analyzer,
+            10 => Self::Setup,
             _ => Self::Home,
         }
     }
@@ -347,6 +350,24 @@ const fn view_preset(view: BgView) -> ViewPreset {
                 w: 2.45,
                 h: 0.46,
                 d: 1.50,
+            }),
+        },
+        // The stereo mix output at the rear, from the side: the saturator comes after it.
+        BgView::Sat => ViewPreset {
+            cam_pos: [12.4, 9.8, -17.5],
+            look_at: [2.30, -0.18, -2.40],
+            base_yaw: 0.0,
+            sway_amp: 0.045,
+            spin_speed: 0.045,
+            cutoff_alpha: 0.0,
+            hover_tilt_x: -0.015,
+            focus_box: Some(FocusBox {
+                x: 1.98,
+                y: -0.18,
+                z: -2.58,
+                w: 2.55,
+                h: 0.52,
+                d: 0.45,
             }),
         },
         // Lower-left/center 2×24 LCD, 4 Soft Encoders & 3-digit 7-segment Program section.
@@ -3058,7 +3079,7 @@ mod tests {
     }
 
     #[test]
-    fn all_nine_tabs_have_distinct_views_and_converge() {
+    fn all_tabs_have_distinct_views_and_converge() {
         let mut bg = Bg3d::new(true);
         assert!(bg.is_visible());
         assert!(bg.needs_repaint());

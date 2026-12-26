@@ -1,6 +1,6 @@
 //! DAW-automatable parameters and `#[persist]` project state for Sunbox.
 //!
-//! Every exposed parameter maps 1:1 to a verified synth OS v2.02 MIDI CC,
+//! Except for the saturator's, every exposed parameter maps 1:1 to a verified synth OS v2.02 MIDI CC,
 //! so host automation and UI edits always travel through the running PIC17C44 firmware's real
 //! MIDI USART RX handler (`0x5D07..=0x5D86`) and update the emulated hardware CV muxes and DSP.
 
@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::banks;
 use crate::init_patch;
 use crate::patch_model::{Arpeggiator, MultiPatch, SingleDeepParams, pack_single_words};
+use crate::saturation::SaturationParams;
 use crate::scale;
 
 /// Complete DAW-persisted patch state (`#[persist = "patch"]`) so DAW project save/reload
@@ -568,6 +569,10 @@ pub struct SunboxParams {
     pub r4_amt: IntParam,
     #[id = "pan_lfo_rate"]
     pub pan_lfo_rate: IntParam,
+
+    /// Behind the synth, so no MIDI and no preset reaches it.
+    #[nested(group = "Saturation")]
+    pub saturation: SaturationParams,
 }
 
 fn cc_param(name: &str, default: i32) -> IntParam {
@@ -628,6 +633,8 @@ impl Default for SunboxParams {
             r3_amt: cc_param("Routing 3 Amount", 0),
             r4_amt: cc_param("Routing 4 Amount", 0),
             pan_lfo_rate: cc_param("Pan LFO Rate", 0),
+
+            saturation: SaturationParams::default(),
         }
     }
 }
@@ -704,6 +711,30 @@ mod tests {
     use super::*;
     use crate::engine::extract_ccs_from_words;
     use crate::os_files::decode_preset_file;
+
+    #[test]
+    fn the_saturator_has_parameters_of_its_own() {
+        let params = SunboxParams::default();
+        let ids: Vec<String> = params.param_map().into_iter().map(|(id, ..)| id).collect();
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len());
+        let saturator: Vec<_> = ids.iter().filter(|id| id.starts_with("sat_")).collect();
+        assert_eq!(saturator.len(), 3 + 2 * 7);
+        // Projects and automation refer to these.
+        for id in [
+            "sat_on",
+            "sat_mid_side",
+            "sat_knee",
+            "sat_drive",
+            "sat_side_output",
+        ] {
+            assert!(
+                ids.iter().any(|other| other == id),
+                "{id} is missing: {saturator:?}"
+            );
+        }
+        assert_eq!(ids.len(), NUM_CC_PARAMS + 5 + saturator.len());
+    }
 
     fn repack(
         words: &[u16; 64],

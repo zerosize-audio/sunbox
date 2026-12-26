@@ -19,6 +19,7 @@ use crate::os_files::{self, PresetBank};
 use crate::params::{EXTRA_PARAM_CC, NUM_CC_PARAMS, PARAM_CC, PARAM_DEFAULTS, PersistedPatch};
 use crate::patch_model::Arpeggiator;
 use crate::resampler::NATIVE_SAMPLE_RATE;
+use crate::saturation::SaturationMeters;
 use crate::settings::Settings;
 
 /// Power-of-two capacity of the lock-free stereo analyzer ring (`~341 ms` @ 48 kHz).
@@ -255,6 +256,7 @@ pub struct Shared {
     pub wave_rom_custom: AtomicBool,
 
     pub analyzer: AnalyzerRing,
+    pub saturation: SaturationMeters,
     pub lcd_lines: Mutex<[String; 2]>,
     pub os_description: Mutex<String>,
     pub os_path: Mutex<Option<PathBuf>>,
@@ -293,6 +295,7 @@ impl Shared {
             program_index: AtomicU8::new(0),
             wave_rom_custom: AtomicBool::new(settings.wave_rom_path.is_some()),
             analyzer: AnalyzerRing::new(44_100.0),
+            saturation: SaturationMeters::default(),
             lcd_lines: Mutex::new([
                 "Synth OS v2.02          ".to_owned(),
                 "Load SUNOS_202.MID      ".to_owned(),

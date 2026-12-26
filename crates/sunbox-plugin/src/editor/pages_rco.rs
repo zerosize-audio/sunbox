@@ -77,7 +77,7 @@ impl EditorUi {
             },
         );
         if open_rom {
-            self.page = 7; // ROM tab
+            self.page = 8; // ROM tab
         }
 
         // Row 0: Wave Bank 1..8 + Bank Name + RCO 1/2 Octaves & Directions

@@ -18,6 +18,7 @@ mod pages_patches;
 mod pages_rco;
 mod pages_rom;
 mod pages_routing;
+mod pages_sat;
 mod pages_vco;
 pub mod snapshot;
 mod widgets;
@@ -55,9 +56,10 @@ use crate::settings::{self, Settings};
 use crate::value_entry;
 use crate::wav_rom::{self, WaveImportMode};
 
-/// All 10 Sunbox pages in canonical tab-bar order (matches `BgView::ALL`).
-pub const TAB_NAMES: [&str; 10] = [
-    "HOME", "VCO", "RCO", "FILTER", "ENV/LFO", "ROUTING", "PATCHES", "ROM", "ANALYZER", "SETUP",
+/// All 11 Sunbox pages in canonical tab-bar order (matches `BgView::ALL`).
+pub const TAB_NAMES: [&str; 11] = [
+    "HOME", "VCO", "RCO", "FILTER", "ENV/LFO", "ROUTING", "SAT", "PATCHES", "ROM", "ANALYZER",
+    "SETUP",
 ];
 
 const RAND_SCOPES: [&str; 6] = ["ALL", "VCO", "RCO", "FILTER", "ENV/LFO", "ROUTING"];
@@ -144,6 +146,7 @@ pub(super) struct EditorUi {
     pub(super) shared: Arc<Shared>,
     bg3d: Bg3d,
     analyzer: AnalyzerState,
+    sat: pages_sat::SatView,
     pub(super) page: usize,
     audition: bool,
     rand_amount: f32,
@@ -190,6 +193,7 @@ impl EditorUi {
             shared,
             bg3d,
             analyzer: AnalyzerState::new(),
+            sat: pages_sat::SatView::default(),
             page: 0,
             audition: false,
             rand_amount: 0.25,
@@ -851,7 +855,7 @@ impl EditorUi {
 
                 // 4. Active page body (or BYO OS onboarding screen when OS is missing on synth tabs)
                 let status = self.shared.status();
-                let show_onboarding = status == EngineStatus::NoFirmware && self.page <= 6;
+                let show_onboarding = status == EngineStatus::NoFirmware && self.page <= 7;
 
                 if show_onboarding {
                     self.draw_onboarding(ui, plate);
@@ -863,9 +867,15 @@ impl EditorUi {
                         3 => self.draw_filter(ui, plate, setter),
                         4 => self.draw_env_lfo(ui, plate, setter),
                         5 => self.draw_routing(ui, plate, setter),
-                        6 => self.draw_patches(ui, plate, setter),
-                        7 => self.draw_rom(ui, plate, setter),
-                        8 => {
+                        6 => {
+                            self.draw_sat(ui, plate, setter);
+                            if self.params.saturation.on.value() {
+                                ctx.request_repaint_after(Duration::from_millis(16));
+                            }
+                        }
+                        7 => self.draw_patches(ui, plate, setter),
+                        8 => self.draw_rom(ui, plate, setter),
+                        9 => {
                             self.analyzer.show(ui, plate, &self.shared.analyzer);
                             if !self.analyzer.frozen {
                                 ctx.request_repaint_after(Duration::from_millis(16));
@@ -1025,7 +1035,7 @@ impl EditorUi {
             self.open_file_dialog(DialogKind::PickOs);
         }
         if setup_clicked {
-            self.page = 9; // SETUP tab
+            self.page = 10; // SETUP tab
         }
     }
 
@@ -1279,7 +1289,7 @@ impl EditorUi {
                 0 => 1, // MIX -> VCO
                 1 => 3, // 4-POLE MORPH -> FILTER
                 2 => 4, // VCA -> ENV/LFO
-                _ => 8, // OUT -> ANALYZER
+                _ => 9, // OUT -> ANALYZER
             };
         }
 
@@ -1614,7 +1624,7 @@ impl EditorUi {
             self.notice = Some(("RESTORED CC0 1.0 DEFAULT WAVE ROM".to_owned(), false));
         }
         if import_syx {
-            self.page = 6; // PATCHES tab
+            self.page = 7; // PATCHES tab
             self.open_file_dialog(DialogKind::ImportPatch);
         }
         if export_syx {
@@ -1776,7 +1786,7 @@ mod tests {
         ];
         ui.import_presets(&files, &setter);
         ui.sent();
-        ui.page = 6;
+        ui.page = 7;
         let ctx = egui::Context::default();
         zerosize_ui::install(&ctx, crate::SUNBOX_SKIN);
         scale::configure(&ctx);
@@ -1952,7 +1962,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_all_10_pages_and_submodes_render_cleanly_with_sunbox_skin() {
+    fn headless_all_pages_and_submodes_render_cleanly_with_sunbox_skin() {
         let ctx = egui::Context::default();
         zerosize_ui::install(&ctx, crate::SUNBOX_SKIN);
         scale::configure(&ctx);
@@ -1962,7 +1972,7 @@ mod tests {
         let dummy = DummyGuiContext;
         let setter = ParamSetter::new(&dummy);
 
-        // Render all 10 tabs + Routing sub-views (1, 2) + Patches Multi mode + Onboarding
+        // Render all tabs + Routing sub-views (1, 2) + Patches Multi mode + Onboarding
         for (page, &tab_name) in TAB_NAMES.iter().enumerate() {
             ui_state.page = page;
             let raw = egui::RawInput {
@@ -2000,7 +2010,7 @@ mod tests {
         }
 
         // Patches with banks: a list, the bank list, and the questions before a change
-        ui_state.page = 6;
+        ui_state.page = 7;
         ui_state.import_presets(&[preset_file(&place, "Set.syx", 0, 200)], &setter);
         for step in 0..4 {
             match step {
@@ -2023,7 +2033,7 @@ mod tests {
         std::fs::remove_dir_all(place.data).unwrap();
 
         // Patches Multi mode
-        ui_state.page = 6;
+        ui_state.page = 7;
         ui_state.params.persisted_patch.lock().unwrap().multi_mode = true;
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(

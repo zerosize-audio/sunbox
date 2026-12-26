@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use nih_plug::prelude::{BoolParam, IntParam, IntRange};
 use nih_plug_egui::egui::{self, ClippedPrimitive};
 use nih_plug_egui::egui_glow::{self, glow, glow::HasContext as _};
 use sunbox_plugin::banks::Place;
@@ -37,6 +38,7 @@ use sunbox_plugin::init_patch;
 use sunbox_plugin::os_files::PresetBank;
 use sunbox_plugin::params::SunboxParams;
 use sunbox_plugin::patch_model::encode_ascii_name;
+use sunbox_plugin::saturation::Saturation;
 use sunbox_plugin::scale;
 use sunbox_plugin::settings::Settings;
 use zerosize_ui::Skin;
@@ -456,6 +458,7 @@ pub fn main() {
 
     let mut collected = 0usize;
     let mut peak = 0.0f32;
+    let mut chord = Vec::with_capacity(16_384);
     let audio_deadline = Instant::now() + Duration::from_secs(10);
     while collected < 16_384 {
         assert!(
@@ -465,6 +468,7 @@ pub fn main() {
         if let Some((l, r)) = worker.pop_stereo() {
             shared.analyzer.push(l, r);
             peak = peak.max(l.abs()).max(r.abs());
+            chord.push((l, r));
             collected += 1;
         } else {
             shared.wake();
@@ -515,14 +519,14 @@ pub fn main() {
         (5, 0, false, "routing.png"),
         (5, 1, false, "routing_ctrl.png"),
         (5, 2, false, "routing_vel.png"),
-        (6, 0, false, "patches.png"),
-        (6, 1, false, "patches_banks.png"),
-        (6, 2, false, "patches_store.png"),
-        (6, 3, false, "patches_remove.png"),
-        (6, 0, true, "patches_multi.png"),
-        (7, 0, false, "rom.png"),
-        (8, 0, false, "analyzer.png"),
-        (9, 0, false, "setup.png"),
+        (7, 0, false, "patches.png"),
+        (7, 1, false, "patches_banks.png"),
+        (7, 2, false, "patches_store.png"),
+        (7, 3, false, "patches_remove.png"),
+        (7, 0, true, "patches_multi.png"),
+        (8, 0, false, "rom.png"),
+        (9, 0, false, "analyzer.png"),
+        (10, 0, false, "setup.png"),
     ];
 
     let only_filter = std::env::args().nth(2);
@@ -534,8 +538,8 @@ pub fn main() {
         }
         snap.set_page(page);
         snap.set_routing_subview(routing_sub);
-        snap.set_managing_banks(page == 6 && routing_sub % 2 == 1);
-        snap.set_asking(page == 6 && routing_sub >= 2);
+        snap.set_managing_banks(page == 7 && routing_sub % 2 == 1);
+        snap.set_asking(page == 7 && routing_sub >= 2);
         snap.set_multi_mode(multi_mode);
         capture_page(
             &mut gl,
@@ -545,6 +549,37 @@ pub fn main() {
             2.0 + idx as f64 * 0.5,
             w as u32,
             h as u32,
+        );
+    }
+
+    // The SAT page has settings of its own, and its meters show the chord.
+    for (on, mid_side, filename) in [
+        (false, false, "sat_off.png"),
+        (true, false, "sat.png"),
+        (true, true, "sat_mid_side.png"),
+    ] {
+        if only_filter
+            .as_ref()
+            .is_some_and(|f| !filename.contains(f.as_str()))
+        {
+            continue;
+        }
+        let mut params = SunboxParams::default();
+        params.saturation.on = BoolParam::new("", on);
+        params.saturation.mid_side = BoolParam::new("", mid_side);
+        let range = |min, max| IntRange::Linear { min, max };
+        params.saturation.main.drive = IntParam::new("", 18, range(0, 36)).with_unit(" dB");
+        params.saturation.main.even = IntParam::new("", 24, range(-100, 100)).with_unit(" %");
+        let mut saturation = Saturation::new(44_100.0);
+        saturation.reset(&params.saturation);
+        for &(l, r) in &chord {
+            saturation.process(l, r);
+        }
+        saturation.write_meters(&shared.saturation);
+        let mut snap = SnapshotGui::new(Arc::new(params), Arc::clone(&shared));
+        snap.set_page(6);
+        capture_page(
+            &mut gl, &mut snap, &out_dir, filename, 2.0, w as u32, h as u32,
         );
     }
 
