@@ -194,6 +194,7 @@ pub struct SunboxEngine {
     /// Smoothed master volume gain (prevents zipper clicks on CC 7 / Master Vol sweeps).
     master_vol_s: f64,
     master_tuning_hz: f64,
+    fast_modulation: bool,
     booted: bool,
     /// Stored contents of Single slot 0. The NVRAM slot itself doubles as the load buffer for
     /// live edits ([`Self::send_sysex_single_patch_live`]), which must not destroy the preset.
@@ -227,6 +228,7 @@ impl SunboxEngine {
             master_adaa: [TanhAdaa::default(); 2],
             master_vol_s: 0.56,
             master_tuning_hz: 440.0,
+            fast_modulation: false,
             booted: false,
             preset0: [0; 64],
             live_single: [0; 64],
@@ -270,6 +272,14 @@ impl SunboxEngine {
     pub fn set_master_tuning_hz(&mut self, a4_hz: f64) {
         self.master_tuning_hz = a4_hz.clamp(415.0, 466.0);
         self.bus.set_tuning_hz(self.master_tuning_hz);
+    }
+
+    /// Sets whether voices that modulate with an oscillator or noise compute their modulation four
+    /// times per sample (default off). It takes up to twice the CPU time, and holds from the next
+    /// note on.
+    pub fn set_fast_modulation(&mut self, on: bool) {
+        self.fast_modulation = on;
+        self.bus.set_fast_modulation(on);
     }
 
     /// Reads the running firmware's live 64-word Single Patch edit buffer
@@ -634,6 +644,7 @@ impl SunboxEngine {
         }
         self.bus.filters = FilterBank::new(&self.bus.voices);
         self.bus.set_tuning_hz(self.master_tuning_hz);
+        self.bus.set_fast_modulation(self.fast_modulation);
         self.cpu.reset();
 
         // Execute genuine BIOS + OS boot.

@@ -151,6 +151,8 @@ pub(super) struct EditorUi {
     undo_stack: Vec<[i32; NUM_CC_PARAMS]>,
     rng: XorShift,
     pub(super) settings: Settings,
+    /// `settings` as they were when last saved.
+    saved_settings: Settings,
     status_line: String,
     last_status_update: Instant,
     pub(super) notice: Option<(String, bool)>,
@@ -194,6 +196,7 @@ impl EditorUi {
             rand_scope: 0,
             undo_stack: Vec::new(),
             rng: XorShift::new(),
+            saved_settings: settings.clone(),
             settings,
             status_line: "INITIALIZING".to_owned(),
             last_status_update: Instant::now()
@@ -238,8 +241,9 @@ impl EditorUi {
     }
 
     pub(super) fn persist_settings(&mut self) {
-        if let Err(e) = settings::save(&self.settings) {
-            self.notice = Some((e, true));
+        match settings::save_changes(&self.saved_settings, &self.settings) {
+            Ok(()) => self.saved_settings = self.settings.clone(),
+            Err(e) => self.notice = Some((e, true)),
         }
         self.shared
             .send(Control::ApplySettings(Box::new(self.settings.clone())));
@@ -1533,6 +1537,16 @@ impl EditorUi {
                         settings_dirty = true;
                     }
                 });
+                if ui
+                    .add(Capsule::new(
+                        &mut self.settings.fast_modulation,
+                        "FAST MODULATION",
+                    ))
+                    .changed()
+                {
+                    settings_dirty = true;
+                }
+                ui.add(Label::caption("FINER AUDIO-RATE ROUTING · UP TO 2× CPU"));
 
                 ui.add_space(6.0);
                 rule(ui);

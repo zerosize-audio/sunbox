@@ -86,6 +86,8 @@ ENV/LFO also has the arpeggiator, which steps in time with your DAW's tempo. An 
 
 Drag a knob to turn it, and hold Shift for fine steps. Double-click to type a value, or Alt-click to go back to the loaded preset's value.
 
+**FAST MODULATION** on the SETUP page computes routings from the oscillators and noise four times per sample. That makes strong audio-rate modulation more accurate, but such patches take up to twice the CPU. It is off by default, and the setting is kept for all projects.
+
 Behind the pages a dim 3D model of the synth turns to frame each one. The SETUP page can turn it off.
 
 ## Good to know

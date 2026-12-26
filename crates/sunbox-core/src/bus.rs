@@ -235,6 +235,13 @@ impl SunboxBus {
         }
     }
 
+    /// Allows or forbids fast modulation on all 8 voice cards.
+    pub fn set_fast_modulation(&mut self, on: bool) {
+        for v in &mut self.voices {
+            v.set_fast_modulation(on);
+        }
+    }
+
     /// Returns whether the front-panel `"SunSyn Panel 1.0"` boot handshake completed.
     #[must_use]
     pub const fn panel_handshake_done(&self) -> bool {

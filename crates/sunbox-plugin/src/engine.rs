@@ -227,7 +227,7 @@ pub enum Control {
     Audition(bool),
     /// Restore full persisted patch state (DAW project load or SysEx import).
     RestorePatch(Box<RestorePatchPayload>),
-    /// Apply machine settings (tuning, MIDI channel).
+    /// Apply machine settings (tuning, MIDI channel, fast modulation).
     ApplySettings(Box<Settings>),
     /// Hot-reload user OS firmware from disk (or `None` to re-resolve).
     ReloadFirmware(Option<PathBuf>),
@@ -464,6 +464,7 @@ fn worker_loop(
 ) {
     let mut engine = SunboxEngine::new(NATIVE_SAMPLE_RATE);
     engine.set_master_tuning_hz(f64::from(settings.tuning_hz));
+    engine.set_fast_modulation(settings.fast_modulation);
 
     // Optional external Wave ROM (defaults to CC0 1.0 generated in SunboxEngine::new).
     if let Some(ref rom_path) = settings.wave_rom_path {
@@ -726,6 +727,7 @@ fn worker_loop(
                 Control::ApplySettings(new_settings) => {
                     settings = *new_settings;
                     engine.set_master_tuning_hz(f64::from(settings.tuning_hz));
+                    engine.set_fast_modulation(settings.fast_modulation);
                     *shared
                         .settings
                         .lock()

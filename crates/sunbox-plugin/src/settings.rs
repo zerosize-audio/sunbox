@@ -20,6 +20,8 @@ pub struct Settings {
     pub midi_channel: u8,
     /// Master A4 reference tuning in Hz (`415.0..=466.0`, default `440.0`).
     pub tuning_hz: f32,
+    /// Compute oscillator and noise modulation four times per sample, for up to twice the CPU time.
+    pub fast_modulation: bool,
     /// Render the Sculta 3D architectural CAD background behind the faceplate.
     pub bg3d_enabled: bool,
     /// Preferred UI zoom scale factor (`0.5..=1.6`, default `0.625` = `800 x 600`).
@@ -34,6 +36,7 @@ impl Default for Settings {
             preset_bank_path: None,
             midi_channel: 0,
             tuning_hz: 440.0,
+            fast_modulation: false,
             bg3d_enabled: true,
             ui_scale: crate::scale::DEFAULT_SCALE,
         }
@@ -115,12 +118,31 @@ pub fn save_to(dir: &Path, settings: &Settings) -> Result<(), String> {
     fs::rename(&tmp, &path).map_err(|e| format!("cannot commit {}: {e}", path.display()))
 }
 
-/// Saves `settings` to [`data_dir`].
+/// Saves what differs between `old` and `new` into `dir/settings.json`, and leaves the rest as
+/// another plugin instance may have saved it since.
+///
+/// # Errors
+/// Returns an I/O or serialization error string if writing fails.
+pub fn save_changes_to(dir: &Path, old: &Settings, new: &Settings) -> Result<(), String> {
+    let json = |s: &Settings| {
+        serde_json::to_value(s).map_err(|e| format!("cannot serialize settings: {e}"))
+    };
+    let (old, new, mut saved) = (json(old)?, json(new)?, json(&load_from(dir))?);
+    for (key, value) in new.as_object().into_iter().flatten() {
+        if old[key] != *value {
+            saved[key] = value.clone();
+        }
+    }
+    let saved = serde_json::from_value(saved).map_err(|e| format!("cannot merge settings: {e}"))?;
+    save_to(dir, &saved)
+}
+
+/// Saves what differs between `old` and `new` to [`data_dir`], see [`save_changes_to`].
 ///
 /// # Errors
 /// Returns an error string if writing fails.
-pub fn save(settings: &Settings) -> Result<(), String> {
-    save_to(&data_dir(), settings)
+pub fn save_changes(old: &Settings, new: &Settings) -> Result<(), String> {
+    save_changes_to(&data_dir(), old, new)
 }
 
 /// Formats a filesystem path with the user's home directory shortened to `~`.
@@ -150,6 +172,7 @@ mod tests {
         assert_eq!(def.midi_channel, 0);
         assert!((def.tuning_hz - 440.0).abs() < 1e-4);
         assert!(def.bg3d_enabled);
+        assert!(!def.fast_modulation);
 
         let custom = Settings {
             firmware_path: Some(PathBuf::from("/tmp/SUNOS_202.MID")),
@@ -157,6 +180,7 @@ mod tests {
             preset_bank_path: Some(PathBuf::from("/tmp/presets.syx")),
             midi_channel: 3,
             tuning_hz: 442.0,
+            fast_modulation: true,
             bg3d_enabled: false,
             ui_scale: 0.75,
         };
@@ -164,6 +188,29 @@ mod tests {
         let loaded = load_from(&dir);
         assert_eq!(loaded, custom);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_instance_keeps_what_another_one_saved() {
+        let dir = std::env::temp_dir().join(format!("sunbox-two-instances-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let opened = Settings::default();
+        let fast = Settings {
+            fast_modulation: true,
+            ..opened.clone()
+        };
+        save_changes_to(&dir, &opened, &fast).unwrap();
+        let tuned = Settings {
+            tuning_hz: 442.0,
+            ..opened.clone()
+        };
+        save_changes_to(&dir, &opened, &tuned).unwrap();
+        let expected = Settings {
+            tuning_hz: 442.0,
+            ..fast
+        };
+        assert_eq!(load_from(&dir), expected);
         let _ = fs::remove_dir_all(&dir);
     }
 

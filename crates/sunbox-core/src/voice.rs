@@ -419,7 +419,7 @@ enum Pace {
     /// Once per host sample, in a step of two ticks. Envelopes and LFOs need no more.
     Slow,
     /// [`FAST_STEPS`] times per host sample, in steps of one tick, for patches that modulate with
-    /// oscillators or noise.
+    /// oscillators or noise. Only if [`AnalogVoice::set_fast_modulation`] allows it.
     Fast,
 }
 
@@ -466,6 +466,8 @@ pub struct AnalogVoice {
     key_oct: f64,
     /// Seconds per host sample.
     host_dt: f64,
+    /// Whether the card may take fast steps.
+    fast_modulation: bool,
     pace: Pace,
     /// Seconds per step.
     dt: f64,
@@ -545,6 +547,7 @@ impl AnalogVoice {
             tuning_scale: 1.0,
             key_oct: 0.0,
             host_dt: 1.0 / sr,
+            fast_modulation: false,
             pace: Pace::Slow,
             dt: 1.0 / sr,
             noise_peak: 1.0,
@@ -582,6 +585,12 @@ impl AnalogVoice {
         self.set_pace(self.pace);
     }
 
+    /// Lets the card compute its modulation several times per sample where the patch routes an
+    /// oscillator or noise, for up to twice the CPU time. Holds from the next note on.
+    pub fn set_fast_modulation(&mut self, on: bool) {
+        self.fast_modulation = on;
+    }
+
     /// Whether the routing taps an oscillator or noise, which move too fast for
     /// [`Pace::Slow`].
     fn routes_audio(&self) -> bool {
@@ -601,7 +610,7 @@ impl AnalogVoice {
         if self.gates_rose == 0 && !(self.was_idle && routed) {
             return;
         }
-        let pace = if routed && self.routes_audio() {
+        let pace = if self.fast_modulation && routed && self.routes_audio() {
             Pace::Fast
         } else {
             Pace::Slow
@@ -1564,10 +1573,11 @@ mod tests {
 
     /// RMS of a held note through element 1 with no amount, so that only the pace differs, and the
     /// pace. `sources` are the latch's Source 1 and 2.
-    fn level_with_sources(sources: u8, level: usize) -> (f64, Pace) {
+    fn level_with_sources(fast: bool, sources: u8, level: usize) -> (f64, Pace) {
         let mut cards = std::array::from_fn(|v| AnalogVoice::new(v, 44_100.0));
         let mut filters = FilterBank::new(&cards);
         let v = &mut cards[0];
+        v.set_fast_modulation(fast);
         for (ch, value) in [
             (level, 1.0),
             (cv::CUTOF, 0.8),
@@ -1593,12 +1603,13 @@ mod tests {
     }
 
     #[test]
-    fn a_card_that_routes_audio_takes_fast_steps_at_the_same_level() {
+    fn only_a_card_that_may_and_routes_audio_takes_fast_steps() {
         let (lfos, vcos) = (0o77, 0o00);
         for source in [cv::VC1LV, cv::NOILV] {
-            let (slow, pace) = level_with_sources(lfos, source);
+            let (slow, pace) = level_with_sources(true, lfos, source);
             assert_eq!(pace, Pace::Slow);
-            let (fast, pace) = level_with_sources(vcos, source);
+            assert_eq!(level_with_sources(false, vcos, source).1, Pace::Slow);
+            let (fast, pace) = level_with_sources(true, vcos, source);
             assert_eq!(pace, Pace::Fast);
             let db = 20.0 * (fast / slow).log10();
             assert!(db.abs() < 0.2, "CV {source:#x}: {db:.2} dB");
